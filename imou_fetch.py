@@ -170,10 +170,93 @@ def save_vision_state(state: dict[str, Any]) -> None:
     VISION_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _sanitize_error_text(text: str, max_len: int = 240) -> str:
+    cleaned = text
+    if GEMINI_API_KEY:
+        cleaned = cleaned.replace(GEMINI_API_KEY, "***")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _format_gemini_http_error(resp: requests.Response) -> str:
+    status_code = resp.status_code
+    err_status = ""
+    err_msg = ""
+    reason = ""
+    try:
+        err = resp.json().get("error", {})
+        if isinstance(err, dict):
+            err_status = str(err.get("status", "")).strip()
+            err_msg = str(err.get("message", "")).strip()
+            details = err.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and item.get("reason"):
+                        reason = str(item["reason"]).strip()
+                        break
+    except Exception:
+        err_msg = resp.text or f"HTTP {status_code}"
+
+    head = f"HTTP {status_code}"
+    if err_status:
+        head += f" {err_status}"
+    if reason:
+        head += f" ({reason})"
+    msg = f"{head}: {err_msg}" if err_msg else head
+
+    combined = f"{reason} {err_msg}"
+    if status_code in (400, 401, 403) and any(
+        token in combined
+        for token in ("API key not valid", "API_KEY_INVALID", "ACCESS_TOKEN_TYPE_UNSUPPORTED")
+    ):
+        msg += (
+            " -> Cần kiểm tra lại GEMINI_API_KEY "
+            "(tạo key mới tại aistudio.google.com/apikey, thường bắt đầu bằng AIza...)"
+        )
+    return _sanitize_error_text(msg, max_len=280)
+
+
+def _extract_gemini_json(body: dict[str, Any]) -> dict[str, Any]:
+    candidates = body.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini trả về rỗng (không có candidates)")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = ""
+    for part in parts:
+        if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
+            candidate_text = part["text"].strip()
+            if candidate_text:
+                text = candidate_text
+                break
+    if not text:
+        for part in parts:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                candidate_text = part["text"].strip()
+                if candidate_text:
+                    text = candidate_text
+                    break
+    if not text:
+        raise RuntimeError("Gemini không trả về nội dung JSON")
+
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Kết quả Gemini không phải JSON object")
+    return parsed
+
+
 def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     if not GEMINI_API_KEY:
         return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     prompt = (
         "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
@@ -187,10 +270,11 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     payload = {
         "contents": [
             {
+                "role": "user",
                 "parts": [
                     {"text": prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
-                ]
+                    {"inlineData": {"mimeType": "image/jpeg", "data": img_b64}},
+                ],
             }
         ],
         "generationConfig": {
@@ -198,30 +282,37 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
             "temperature": 0.1,
         },
     }
-    resp = requests.post(
-        url,
-        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-        json=payload,
-        timeout=30,
-    )
-    resp.raise_for_status()
-    body = resp.json()
-    text = (
-        body.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-        .strip()
-    )
-    if not text:
-        return None
-    parsed = json.loads(text)
-    return {
-        "car_parked": bool(parsed.get("car_parked", False)),
-        "door_open": bool(parsed.get("door_open", False)),
-        "person_at_door": bool(parsed.get("person_at_door", False)),
-        "summary": str(parsed.get("summary", "")).strip(),
-    }
+    if GEMINI_API_KEY.startswith("AQ."):
+        endpoints = [
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{GEMINI_MODEL}:generateContent",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        ]
+    else:
+        endpoints = [
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        ]
+
+    last_err = ""
+    for idx, url in enumerate(endpoints):
+        resp = requests.post(
+            url,
+            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            parsed = _extract_gemini_json(resp.json())
+            return {
+                "car_parked": bool(parsed.get("car_parked", False)),
+                "door_open": bool(parsed.get("door_open", False)),
+                "person_at_door": bool(parsed.get("person_at_door", False)),
+                "summary": str(parsed.get("summary", "")).strip(),
+            }
+        last_err = _format_gemini_http_error(resp)
+        if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
+            continue
+        raise RuntimeError(last_err)
+    raise RuntimeError(last_err or "Gemini API không phản hồi thành công")
 
 
 def evaluate_state_events(
@@ -292,7 +383,7 @@ def on_new_image(
     image_path: Path,
     alarm: dict[str, Any],
     vision_state: dict[str, Any],
-    stats: dict[str, int] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> None:
     alarm_time = alarm.get("localDate") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[SAVED] Đã lưu 1 ảnh cảnh báo mới | time={alarm_time}")
@@ -304,15 +395,18 @@ def on_new_image(
         try:
             detected = analyze_image_with_gemini(image_path)
         except Exception as exc:
-            print(f"[AI ERROR] Gemini phân tích lỗi: {type(exc).__name__}")
+            err_detail = _sanitize_error_text(str(exc) or type(exc).__name__)
+            print(f"[AI ERROR] Gemini phân tích lỗi: {err_detail}")
             if stats is not None:
                 stats["ai_errors"] += 1
+                stats["last_ai_error"] = err_detail
             return
 
         if not detected:
             print("[AI] Không nhận được kết quả hợp lệ từ Gemini.")
             if stats is not None:
                 stats["ai_errors"] += 1
+                stats["last_ai_error"] = "Không nhận được kết quả hợp lệ từ Gemini."
             return
 
         if stats is not None:
@@ -347,7 +441,7 @@ def on_new_image(
         print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {exc}")
 
 
-def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> None:
+def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> None:
     car_status = "Đang có xe đậu" if vision_state.get("car_parked") else "Không có xe"
     door_status = "Đang mở" if vision_state.get("door_open") else "Đang đóng"
     person_status = "Đang có người đứng" if vision_state.get("person_at_door") else "Không có người"
@@ -356,10 +450,16 @@ def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> No
         f"AI kiểm tra: {stats['ai_checked']} | "
         f"Đạt yêu cầu: {stats['matched_events']} | "
         f"Bỏ qua: {stats['skipped']} | "
+        f"Lỗi AI: {stats['ai_errors']} | "
         f"Đã gửi Zalo: {stats['sent_zalo']}"
     )
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
+        last_ai_error = str(stats.get("last_ai_error", "")).strip()
+        error_row = ""
+        if last_ai_error:
+            safe_err = last_ai_error.replace("|", "/").replace("`", "'")
+            error_row = f"| Chi tiết lỗi AI gần nhất | `{safe_err}` |\n"
         md = (
             "### Báo cáo quét Imou\n\n"
             "| Mục | Số lượng / Trạng thái |\n"
@@ -369,6 +469,7 @@ def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> No
             f"| Đạt yêu cầu (xe/cửa/người đổi trạng thái) | **{stats['matched_events']}** |\n"
             f"| Bỏ qua (không liên quan) | **{stats['skipped']}** |\n"
             f"| Lỗi AI | **{stats['ai_errors']}** |\n"
+            f"{error_row}"
             f"| Ảnh đã gửi về Zalo | **{stats['sent_zalo']}** |\n"
             f"| Trạng thái xe hiện tại | **{car_status}** |\n"
             f"| Trạng thái cửa hiện tại | **{door_status}** |\n"
@@ -399,7 +500,7 @@ def poll_once(
     client: ImouClient,
     seen: set[str],
     vision_state: dict[str, Any],
-    stats: dict[str, int] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> int:
     now = datetime.now()
     begin_dt = now - timedelta(minutes=LOOKBACK_MINUTES)
@@ -489,12 +590,13 @@ def main() -> None:
     )
 
     if run_once:
-        stats = {
+        stats: dict[str, Any] = {
             "new_alarms": 0,
             "ai_checked": 0,
             "matched_events": 0,
             "skipped": 0,
             "ai_errors": 0,
+            "last_ai_error": "",
             "sent_zalo": 0,
         }
         count = poll_once(client, seen, vision_state, stats)
@@ -510,6 +612,7 @@ def main() -> None:
                 "matched_events": 0,
                 "skipped": 0,
                 "ai_errors": 0,
+                "last_ai_error": "",
                 "sent_zalo": 0,
             }
             count = poll_once(client, seen, vision_state, stats)
