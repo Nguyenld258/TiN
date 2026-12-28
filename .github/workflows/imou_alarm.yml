@@ -7,13 +7,14 @@ on:
   workflow_dispatch: # Cho phép bấm chạy thủ công để test
     inputs:
       mode:
-        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp ảnh ngay)"
+        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = chụp thử & test Gemini AI)"
         required: true
         default: "alarm"
         type: choice
         options:
           - alarm
           - test_snap
+          - test_ai
 
 jobs:
   check-alarms:
@@ -59,6 +60,8 @@ jobs:
         run: |
           if [ "${{ inputs.mode }}" = "test_snap" ]; then
             python test_send.py
+          elif [ "${{ inputs.mode }}" = "test_ai" ]; then
+            TEST_AI_SNAP=true python imou_fetch.py
           else
             python imou_fetch.py
           fi

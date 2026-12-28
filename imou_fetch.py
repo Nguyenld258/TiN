@@ -264,7 +264,9 @@ def _extract_gemini_json(body: dict[str, Any]) -> dict[str, Any]:
 def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     if not GEMINI_API_KEY:
         return None
-    img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    raw_bytes = image_path.read_bytes()
+    mime_type = _detect_image_mime(raw_bytes)
+    img_b64 = base64.b64encode(raw_bytes).decode("ascii")
     prompt = (
         "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
         '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
@@ -280,7 +282,7 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
                 "role": "user",
                 "parts": [
                     {"text": prompt},
-                    {"inlineData": {"mimeType": "image/jpeg", "data": img_b64}},
+                    {"inlineData": {"mimeType": mime_type, "data": img_b64}},
                 ],
             }
         ],
@@ -350,6 +352,31 @@ def evaluate_state_events(
     return events, new_state
 
 
+def _normalize_image_bytes(data: bytes) -> tuple[bytes | None, str]:
+    if len(data) < 64:
+        return None, "dữ liệu quá nhỏ"
+    if data.startswith(b"\xff\xd8\xff"):
+        eoi = data.rfind(b"\xff\xd9")
+        if eoi != -1:
+            data = data[: eoi + 2]
+        return data, "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data, "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return data, "image/webp"
+    if data.startswith(b"DHAV"):
+        return None, "DHAV_ENCRYPTED"
+    return None, "định dạng không phải JPEG/PNG/WebP"
+
+
+def _detect_image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
 def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2.0) -> bool:
     for attempt in range(1, retries + 1):
         resp = requests.get(url, timeout=30)
@@ -358,11 +385,14 @@ def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2
             time.sleep(delay)
             continue
         resp.raise_for_status()
-        content_type = resp.headers.get("Content-Type", "")
-        if "image" not in content_type and len(resp.content) < 500:
-            print(f"[WARN] Nội dung tải về không giống ảnh ({content_type}): {url}")
+        normalized, reason = _normalize_image_bytes(resp.content)
+        if normalized is None:
+            if reason == "DHAV_ENCRYPTED":
+                print("[INFO] Ảnh cảnh báo từ Imou đang ở dạng mã hóa (DHAV), sẽ chuyển sang chụp ảnh trực tiếp không mã hóa.")
+            else:
+                print(f"[WARN] Nội dung tải về không phải ảnh hợp lệ ({reason}).")
             return False
-        save_path.write_bytes(resp.content)
+        save_path.write_bytes(normalized)
         return True
     return False
 
@@ -418,6 +448,10 @@ def on_new_image(
 
         if stats is not None:
             stats["ai_checked"] += 1
+            stats["ai_summary"] = (
+                f"xe={detected['car_parked']}, cửa={detected['door_open']}, "
+                f"người={detected['person_at_door']} — {detected['summary']}"
+            )
 
         events, new_state = evaluate_state_events(vision_state, detected)
         vision_state.update(new_state)
@@ -471,6 +505,11 @@ def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> No
         if last_ai_error:
             safe_err = last_ai_error.replace("|", "/").replace("`", "'")
             error_row = f"| Chi tiết lỗi AI gần nhất | `{safe_err}` |\n"
+        ai_summary = str(stats.get("ai_summary", "")).strip()
+        ai_summary_row = ""
+        if ai_summary:
+            safe_summary = ai_summary.replace("|", "/").replace("`", "'")
+            ai_summary_row = f"| Kết quả AI gần nhất | `{safe_summary}` |\n"
         md = (
             "### Báo cáo quét Imou\n\n"
             "| Mục | Số lượng / Trạng thái |\n"
@@ -478,6 +517,7 @@ def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> No
             f"{scan_row}"
             f"| Cảnh báo mới từ Imou | **{stats['new_alarms']}** |\n"
             f"| Đã kiểm tra bằng Gemini AI | **{stats['ai_checked']}** |\n"
+            f"{ai_summary_row}"
             f"| Đạt yêu cầu (xe/cửa/người đổi trạng thái) | **{stats['matched_events']}** |\n"
             f"| Bỏ qua (không liên quan) | **{stats['skipped']}** |\n"
             f"| Lỗi AI | **{stats['ai_errors']}** |\n"
@@ -526,6 +566,8 @@ def poll_once(
         stats["scan_window"] = f"{begin_str} -> {end_str}"
     print(f"[SCAN] Khung giờ camera (UTC{CAMERA_TZ_OFFSET:+g}): {begin_str} -> {end_str} | Tìm thấy: {len(alarms)} bản ghi")
     new_count = 0
+    need_live_snap = False
+    latest_alarm_for_snap: dict[str, Any] | None = None
 
     for alarm in sorted(alarms, key=lambda a: str(a.get("time", ""))):
         alarm_id = str(alarm.get("alarmId", ""))
@@ -543,15 +585,10 @@ def poll_once(
         if not urls and isinstance(thumb_url, str) and thumb_url.startswith("http"):
             urls.append(thumb_url)
 
-        if not urls and USE_SNAP_FALLBACK:
-            print("[INFO] Cảnh báo không có ảnh đính kèm, thử chụp trực tiếp...")
-            snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
-            if snap_url:
-                urls.append(snap_url)
-
         ts_label = str(alarm.get("localDate") or now_str)
         ts_safe = ts_label.replace(":", "-").replace(" ", "_")
 
+        got_valid_image = False
         if not urls:
             print(f"[WARN] Cảnh báo ({ts_label}) không lấy được URL ảnh.")
         else:
@@ -562,10 +599,26 @@ def poll_once(
                 try:
                     if download_image(url, out_file):
                         on_new_image(out_file, alarm, vision_state, stats)
+                        got_valid_image = True
                 except Exception as exc:
                     print(f"[ERROR] Tải ảnh thất bại: {type(exc).__name__}")
 
+        if not got_valid_image:
+            need_live_snap = True
+            latest_alarm_for_snap = alarm
+
         seen.add(alarm_id)
+
+    if need_live_snap and USE_SNAP_FALLBACK and latest_alarm_for_snap is not None:
+        print("[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để phân tích...")
+        try:
+            snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
+            if snap_url:
+                out_file = OUTPUT_DIR / f"live_snap_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
+                if download_image(snap_url, out_file):
+                    on_new_image(out_file, latest_alarm_for_snap, vision_state, stats)
+        except Exception as exc:
+            print(f"[ERROR] Chụp ảnh trực tiếp thất bại: {type(exc).__name__}")
 
     if new_count > 0:
         save_seen_ids(seen)
@@ -592,6 +645,60 @@ def poll_once(
     return new_count
 
 
+def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
+    now = now_camera()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    stats: dict[str, Any] = {
+        "scan_window": f"test_ai @ {now_str}",
+        "new_alarms": 1,
+        "ai_checked": 0,
+        "ai_summary": "",
+        "matched_events": 0,
+        "skipped": 0,
+        "ai_errors": 0,
+        "last_ai_error": "",
+        "sent_zalo": 0,
+    }
+    print("[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để test Gemini AI...")
+    try:
+        snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
+        if not snap_url:
+            raise RuntimeError("Không lấy được URL ảnh snapshot từ Imou.")
+        out_file = OUTPUT_DIR / f"test_ai_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
+        if not download_image(snap_url, out_file):
+            raise RuntimeError("Ảnh chụp trực tiếp không hợp lệ.")
+    except Exception as exc:
+        err_detail = _sanitize_error_text(str(exc) or type(exc).__name__)
+        stats["ai_errors"] = 1
+        stats["last_ai_error"] = err_detail
+        print(f"[AI ERROR] Không lấy được ảnh test AI: {err_detail}")
+        write_run_summary(stats, vision_state)
+        return
+
+    if GEMINI_API_KEY:
+        try:
+            detected = analyze_image_with_gemini(out_file)
+            if not detected:
+                raise RuntimeError("Không nhận được kết quả hợp lệ từ Gemini.")
+            stats["ai_checked"] = 1
+            stats["ai_summary"] = (
+                f"xe={detected['car_parked']}, cửa={detected['door_open']}, "
+                f"người={detected['person_at_door']} — {detected['summary']}"
+            )
+            print(f"[AI TEST] {stats['ai_summary']}")
+        except Exception as exc:
+            err_detail = _sanitize_error_text(str(exc) or type(exc).__name__)
+            stats["ai_errors"] = 1
+            stats["last_ai_error"] = err_detail
+            print(f"[AI ERROR] Gemini phân tích lỗi: {err_detail}")
+    else:
+        stats["ai_errors"] = 1
+        stats["last_ai_error"] = "Thiếu GEMINI_API_KEY"
+        print("[AI ERROR] Thiếu GEMINI_API_KEY")
+
+    write_run_summary(stats, vision_state)
+
+
 def main() -> None:
     validate_config()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -599,18 +706,24 @@ def main() -> None:
     seen = load_seen_ids()
     vision_state = load_vision_state()
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
+    test_ai = os.getenv("TEST_AI_SNAP", "false").lower() == "true"
 
     print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
     print(
         f"[START] AI lọc: {'BẬT (' + GEMINI_MODEL + ')' if GEMINI_API_KEY else 'TẮT'} | "
-        f"Chế độ: {'1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s'}"
+        f"Chế độ: {'test AI' if test_ai else ('1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s')}"
     )
+
+    if test_ai:
+        test_ai_once(client, vision_state)
+        return
 
     if run_once:
         stats: dict[str, Any] = {
             "scan_window": "",
             "new_alarms": 0,
             "ai_checked": 0,
+            "ai_summary": "",
             "matched_events": 0,
             "skipped": 0,
             "ai_errors": 0,
@@ -628,6 +741,7 @@ def main() -> None:
                 "scan_window": "",
                 "new_alarms": 0,
                 "ai_checked": 0,
+                "ai_summary": "",
                 "matched_events": 0,
                 "skipped": 0,
                 "ai_errors": 0,
