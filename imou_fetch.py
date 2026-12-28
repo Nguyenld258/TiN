@@ -303,7 +303,16 @@ def _parse_json_object(text: str) -> dict[str, Any]:
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
-    parsed = json.loads(cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            raise RuntimeError(f"AI không trả về JSON hợp lệ: {_sanitize_error_text(cleaned, 120)}")
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            raise RuntimeError(f"AI không trả về JSON hợp lệ: {_sanitize_error_text(cleaned, 120)}")
     if not isinstance(parsed, dict):
         raise RuntimeError("Kết quả AI không phải JSON object")
     return parsed
@@ -335,8 +344,6 @@ def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
         raise RuntimeError("Thiếu GITHUB_MODELS_TOKEN")
     headers = {
         "Authorization": f"Bearer {GITHUB_MODELS_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
         "Content-Type": "application/json",
     }
     last_err = ""
@@ -373,28 +380,37 @@ def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
                 continue
             raise RuntimeError(last_err)
         if resp.status_code == 200:
-            body = resp.json()
-            choices = body.get("choices") or []
-            content = choices[0].get("message", {}).get("content", "") if choices else ""
-            if isinstance(content, list):
-                content = "".join(
-                    str(part.get("text", ""))
-                    for part in content
-                    if isinstance(part, dict)
+            try:
+                body = resp.json()
+                choices = body.get("choices") or []
+                content = choices[0].get("message", {}).get("content", "") if choices else ""
+                if isinstance(content, list):
+                    content = "".join(
+                        str(part.get("text", ""))
+                        for part in content
+                        if isinstance(part, dict)
+                    )
+                if not str(content).strip():
+                    raise RuntimeError(f"GitHub Models {model_name} trả về content rỗng")
+                parsed = _parse_json_object(str(content))
+                return {
+                    "car_parked": bool(parsed.get("car_parked", False)),
+                    "door_open": bool(parsed.get("door_open", False)),
+                    "person_at_door": bool(parsed.get("person_at_door", False)),
+                    "summary": str(parsed.get("summary", "")).strip(),
+                    "model": f"github:{model_name}",
+                }
+            except Exception as exc:
+                ct = resp.headers.get("Content-Type", "")
+                preview = _sanitize_error_text(resp.text[:120], max_len=120) if resp.text else "<empty>"
+                last_err = _sanitize_error_text(
+                    f"GitHub Models {model_name} HTTP 200 parse lỗi (ct={ct}, len={len(resp.text)}): {exc} | body={preview}",
+                    max_len=240,
                 )
-            if not str(content).strip():
-                last_err = f"GitHub Models {model_name} trả về rỗng"
                 if idx < len(GITHUB_MODELS_LIST) - 1:
+                    print(f"[AI FALLBACK] {last_err}, chuyển sang {GITHUB_MODELS_LIST[idx + 1]}...")
                     continue
                 raise RuntimeError(last_err)
-            parsed = _parse_json_object(str(content))
-            return {
-                "car_parked": bool(parsed.get("car_parked", False)),
-                "door_open": bool(parsed.get("door_open", False)),
-                "person_at_door": bool(parsed.get("person_at_door", False)),
-                "summary": str(parsed.get("summary", "")).strip(),
-                "model": f"github:{model_name}",
-            }
         last_err = _format_openai_http_error(resp)
         if idx < len(GITHUB_MODELS_LIST) - 1 and resp.status_code in (400, 404, 429, 500, 502, 503, 504):
             print(
