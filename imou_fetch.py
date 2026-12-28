@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -182,9 +183,18 @@ def save_vision_state(state: dict[str, Any]) -> None:
 
 
 def _sanitize_error_text(text: str, max_len: int = 240) -> str:
-    cleaned = text
-    if GEMINI_API_KEY:
-        cleaned = cleaned.replace(GEMINI_API_KEY, "***")
+    cleaned = str(text)
+    for secret in (
+        GEMINI_API_KEY,
+        ZALO_BOT_TOKEN,
+        ZALO_CHAT_ID,
+        APP_SECRET,
+        APP_ID,
+        DEVICE_ID,
+    ):
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    cleaned = re.sub(r"https?://\S+", "<redacted-url>", cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3] + "..."
@@ -500,7 +510,7 @@ def on_new_image(
         if send_photo_to_zalo(image_path, caption) and stats is not None:
             stats["sent_zalo"] += 1
     except Exception as exc:
-        print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {exc}")
+        print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {_sanitize_error_text(str(exc) or type(exc).__name__)}")
 
 
 def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> None:
@@ -521,12 +531,12 @@ def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> No
         scan_row = ""
         if scan_window:
             scan_row = f"| Khung giờ quét (UTC{CAMERA_TZ_OFFSET:+g}) | `{scan_window}` |\n"
-        last_ai_error = str(stats.get("last_ai_error", "")).strip()
+        last_ai_error = _sanitize_error_text(str(stats.get("last_ai_error", "")).strip(), max_len=280)
         error_row = ""
         if last_ai_error:
             safe_err = last_ai_error.replace("|", "/").replace("`", "'")
             error_row = f"| Chi tiết lỗi AI gần nhất | `{safe_err}` |\n"
-        ai_summary = str(stats.get("ai_summary", "")).strip()
+        ai_summary = _sanitize_error_text(str(stats.get("ai_summary", "")).strip(), max_len=280)
         ai_summary_row = ""
         if ai_summary:
             safe_summary = ai_summary.replace("|", "/").replace("`", "'")
@@ -802,7 +812,7 @@ def main() -> None:
             else:
                 write_run_summary(stats, vision_state)
         except Exception as exc:
-            print(f"[ERROR] {exc}")
+            print(f"[ERROR] {_sanitize_error_text(str(exc) or type(exc).__name__)}")
         time.sleep(POLL_INTERVAL)
 
 

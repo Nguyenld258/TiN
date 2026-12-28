@@ -1,10 +1,8 @@
 name: Imou Alarm to Zalo
 
 on:
-  schedule:
-    # Chạy tự động mỗi 5 phút (mức nhanh nhất của GitHub Actions)
-    - cron: "*/5 * * * *"
-  workflow_dispatch: # Cho phép bấm chạy thủ công để test
+  # Lịch chạy mỗi 5 phút được kích hoạt qua cron-job.org (workflow_dispatch)
+  workflow_dispatch:
     inputs:
       mode:
         description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = chụp thử & test Gemini AI)"
@@ -15,6 +13,9 @@ on:
           - alarm
           - test_snap
           - test_ai
+
+permissions:
+  contents: read
 
 concurrency:
   group: imou-alarm-check

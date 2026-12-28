@@ -33,7 +33,7 @@ def main() -> None:
     download_image(snap_url, out_file)
 
     now_str = now_camera().strftime("%Y-%m-%d %H:%M:%S")
-    caption = f"[TEST] Ảnh chụp thử từ camera Imou ({DEVICE_ID})\nThời gian: {now_str}"
+    caption = f"[TEST] Ảnh chụp thử từ camera Imou\nThời gian: {now_str}"
     print("[3/3] Đang gửi ảnh về Zalo...")
     send_photo_to_zalo(out_file, caption)
     print("\n=== THÀNH CÔNG! Mở Zalo trên điện thoại kiểm tra nhé! ===")
