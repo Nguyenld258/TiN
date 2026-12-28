@@ -3,5 +3,6 @@
 !.env.example
 alarm_images/
 seen_alarms.json
+vision_state.json
 __pycache__/
 *.pyc

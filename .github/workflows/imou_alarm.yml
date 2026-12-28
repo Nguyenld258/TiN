@@ -5,6 +5,15 @@ on:
     # Chạy tự động mỗi 5 phút (mức nhanh nhất của GitHub Actions)
     - cron: "*/5 * * * *"
   workflow_dispatch: # Cho phép bấm chạy thủ công để test
+    inputs:
+      mode:
+        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp ảnh ngay)"
+        required: true
+        default: "alarm"
+        type: choice
+        options:
+          - alarm
+          - test_snap
 
 jobs:
   check-alarms:
@@ -23,16 +32,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore seen_alarms cache
+      - name: Restore seen_alarms and vision_state cache
         id: cache-seen
         uses: actions/cache/restore@v4
         with:
-          path: seen_alarms.json
+          path: |
+            seen_alarms.json
+            vision_state.json
           key: seen-alarms-${{ github.run_id }}
           restore-keys: |
             seen-alarms-
 
-      - name: Run Imou alarm fetcher once
+      - name: Run Imou script
         env:
           IMOU_API_BASE: ${{ secrets.IMOU_API_BASE || 'https://openapi-sg.easy4ip.com/openapi' }}
           IMOU_APP_ID: ${{ secrets.IMOU_APP_ID }}
@@ -41,13 +52,22 @@ jobs:
           IMOU_CHANNEL_ID: ${{ secrets.IMOU_CHANNEL_ID || '0' }}
           ZALO_BOT_TOKEN: ${{ secrets.ZALO_BOT_TOKEN }}
           ZALO_CHAT_ID: ${{ secrets.ZALO_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-2.5-flash' }}
           LOOKBACK_MINUTES: "20"
           RUN_ONCE: "true"
-        run: python imou_fetch.py
+        run: |
+          if [ "${{ inputs.mode }}" = "test_snap" ]; then
+            python test_send.py
+          else
+            python imou_fetch.py
+          fi
 
-      - name: Save seen_alarms cache
+      - name: Save seen_alarms and vision_state cache
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: seen_alarms.json
+          path: |
+            seen_alarms.json
+            vision_state.json
           key: seen-alarms-${{ github.run_id }}

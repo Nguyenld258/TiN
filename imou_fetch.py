@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -23,10 +24,15 @@ USE_SNAP_FALLBACK = os.getenv("USE_SNAP_FALLBACK", "true").lower() == "true"
 
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "alarm_images"))
 STATE_FILE = Path("seen_alarms.json")
+VISION_STATE_FILE = Path("vision_state.json")
 
 ZALO_BOT_TOKEN = os.getenv("ZALO_BOT_TOKEN", "").strip()
 ZALO_CHAT_ID = os.getenv("ZALO_CHAT_ID", "").strip()
 ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 
 
 class ImouClient:
@@ -139,6 +145,99 @@ def save_seen_ids(seen: set[str]) -> None:
     STATE_FILE.write_text(json.dumps(recent, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def load_vision_state() -> dict[str, Any]:
+    default_state = {"car_parked": False, "door_open": False, "last_updated": ""}
+    if not VISION_STATE_FILE.exists():
+        return default_state
+    try:
+        data = json.loads(VISION_STATE_FILE.read_text(encoding="utf-8"))
+        return {
+            "car_parked": bool(data.get("car_parked", False)),
+            "door_open": bool(data.get("door_open", False)),
+            "last_updated": str(data.get("last_updated", "")),
+        }
+    except Exception:
+        return default_state
+
+
+def save_vision_state(state: dict[str, Any]) -> None:
+    VISION_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
+    if not GEMINI_API_KEY:
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    prompt = (
+        "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
+        '{"car_parked": true/false, "door_open": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
+        "Quy tắc:\n"
+        "- car_parked = true nếu có xe ô tô đang đậu/dừng trước cửa hoặc trong sân (không tính xe máy/xe đạp).\n"
+        "- door_open = true nếu cửa chính/cổng trước nhà đang mở (có thể nhìn thấy khoảng mở hoặc cánh cửa mở ra).\n"
+        "- Nếu không chắc chắn, chọn false."
+    )
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.1,
+        },
+    }
+    resp = requests.post(
+        url,
+        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+        json=payload,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    text = (
+        body.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+        .strip()
+    )
+    if not text:
+        return None
+    parsed = json.loads(text)
+    return {
+        "car_parked": bool(parsed.get("car_parked", False)),
+        "door_open": bool(parsed.get("door_open", False)),
+        "summary": str(parsed.get("summary", "")).strip(),
+    }
+
+
+def evaluate_state_events(
+    prev_state: dict[str, Any], detected: dict[str, Any]
+) -> tuple[list[str], dict[str, Any]]:
+    events: list[str] = []
+    if detected["car_parked"] and not prev_state["car_parked"]:
+        events.append("🚗 Có xe ô tô đậu trước cửa.")
+    elif not detected["car_parked"] and prev_state["car_parked"]:
+        events.append("🚗 Xe ô tô đã rời đi.")
+
+    if detected["door_open"] and not prev_state["door_open"]:
+        events.append("🚪 Phát hiện cửa đang mở.")
+    elif not detected["door_open"] and prev_state["door_open"]:
+        events.append("🚪 Cửa đã đóng lại.")
+
+    new_state = {
+        "car_parked": detected["car_parked"],
+        "door_open": detected["door_open"],
+        "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    return events, new_state
+
+
 def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2.0) -> bool:
     for attempt in range(1, retries + 1):
         resp = requests.get(url, timeout=30)
@@ -175,17 +274,44 @@ def send_photo_to_zalo(image_path: Path, caption: str) -> bool:
     return True
 
 
-def on_new_image(image_path: Path, alarm: dict[str, Any]) -> None:
-    alarm_id = alarm.get("alarmId")
+def on_new_image(image_path: Path, alarm: dict[str, Any], vision_state: dict[str, Any]) -> None:
     alarm_time = alarm.get("localDate") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[SAVED] Đã lưu 1 ảnh cảnh báo mới | time={alarm_time}")
 
-    if ZALO_BOT_TOKEN and ZALO_CHAT_ID:
-        caption = f"Cảnh báo Imou ({DEVICE_ID})\nThời gian: {alarm_time}\nMã cảnh báo: {alarm_id}"
+    if not (ZALO_BOT_TOKEN and ZALO_CHAT_ID):
+        return
+
+    if GEMINI_API_KEY:
         try:
-            send_photo_to_zalo(image_path, caption)
+            detected = analyze_image_with_gemini(image_path)
         except Exception as exc:
-            print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {exc}")
+            print(f"[AI ERROR] Gemini phân tích lỗi: {type(exc).__name__}")
+            return
+
+        if not detected:
+            print("[AI] Không nhận được kết quả hợp lệ từ Gemini.")
+            return
+
+        events, new_state = evaluate_state_events(vision_state, detected)
+        vision_state.update(new_state)
+        save_vision_state(vision_state)
+        print(
+            f"[AI] car_parked={detected['car_parked']} | door_open={detected['door_open']} | events={len(events)}"
+        )
+
+        if not events:
+            print("[AI] Không có thay đổi trạng thái (xe/cửa), bỏ qua không gửi Zalo.")
+            return
+
+        summary_line = f"\nMô tả: {detected['summary']}" if detected.get("summary") else ""
+        caption = "\n".join(events) + f"\nThời gian: {alarm_time}{summary_line}"
+    else:
+        caption = f"Cảnh báo Imou\nThời gian: {alarm_time}"
+
+    try:
+        send_photo_to_zalo(image_path, caption)
+    except Exception as exc:
+        print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {exc}")
 
 
 def validate_config() -> None:
@@ -205,7 +331,7 @@ def validate_config() -> None:
         )
 
 
-def poll_once(client: ImouClient, seen: set[str]) -> int:
+def poll_once(client: ImouClient, seen: set[str], vision_state: dict[str, Any]) -> int:
     now = datetime.now()
     begin_dt = now - timedelta(minutes=LOOKBACK_MINUTES)
     begin_str = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -240,11 +366,13 @@ def poll_once(client: ImouClient, seen: set[str]) -> int:
         if not urls:
             print(f"[WARN] Cảnh báo ({ts_label}) không lấy được URL ảnh.")
         else:
-            for idx, url in enumerate(urls, start=1):
+            # Nếu bật AI thì chỉ cần kiểm tra 1 ảnh đại diện cho mỗi cảnh báo để tiết kiệm quota
+            selected_urls = urls[:1] if GEMINI_API_KEY else urls
+            for idx, url in enumerate(selected_urls, start=1):
                 out_file = OUTPUT_DIR / f"{ts_safe}_{alarm_id}_{idx}.jpg"
                 try:
                     if download_image(url, out_file):
-                        on_new_image(out_file, alarm)
+                        on_new_image(out_file, alarm, vision_state)
                 except Exception as exc:
                     print(f"[ERROR] Tải ảnh thất bại: {type(exc).__name__}")
 
@@ -252,6 +380,22 @@ def poll_once(client: ImouClient, seen: set[str]) -> int:
 
     if new_count > 0:
         save_seen_ids(seen)
+    elif (
+        GEMINI_API_KEY
+        and CHECK_STATE_WHEN_IDLE
+        and (vision_state.get("car_parked") or vision_state.get("door_open"))
+    ):
+        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở -> chụp 1 ảnh kiểm tra xem xe đã đi / cửa đã đóng chưa
+        print("[INFO] Đang có trạng thái xe đậu/cửa mở, chụp 1 ảnh kiểm tra lại...")
+        try:
+            snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
+            if snap_url:
+                out_file = OUTPUT_DIR / f"state_check_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
+                if download_image(snap_url, out_file):
+                    on_new_image(out_file, {"localDate": end_str}, vision_state)
+        except Exception as exc:
+            print(f"[ERROR] Kiểm tra trạng thái bằng snapshot lỗi: {type(exc).__name__}")
+
     return new_count
 
 
@@ -260,19 +404,23 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     client = ImouClient(API_BASE, APP_ID, APP_SECRET)
     seen = load_seen_ids()
+    vision_state = load_vision_state()
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
 
     print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
-    print(f"[START] Chế độ: {'1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s'}")
+    print(
+        f"[START] AI lọc: {'BẬT (' + GEMINI_MODEL + ')' if GEMINI_API_KEY else 'TẮT'} | "
+        f"Chế độ: {'1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s'}"
+    )
 
     if run_once:
-        count = poll_once(client, seen)
+        count = poll_once(client, seen, vision_state)
         print(f"[DONE] Đã xử lý {count} cảnh báo mới.")
         return
 
     while True:
         try:
-            count = poll_once(client, seen)
+            count = poll_once(client, seen, vision_state)
             if count == 0:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] Không có cảnh báo mới.")
         except Exception as exc:
