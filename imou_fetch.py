@@ -146,7 +146,12 @@ def save_seen_ids(seen: set[str]) -> None:
 
 
 def load_vision_state() -> dict[str, Any]:
-    default_state = {"car_parked": False, "door_open": False, "last_updated": ""}
+    default_state = {
+        "car_parked": False,
+        "door_open": False,
+        "person_at_door": False,
+        "last_updated": "",
+    }
     if not VISION_STATE_FILE.exists():
         return default_state
     try:
@@ -154,6 +159,7 @@ def load_vision_state() -> dict[str, Any]:
         return {
             "car_parked": bool(data.get("car_parked", False)),
             "door_open": bool(data.get("door_open", False)),
+            "person_at_door": bool(data.get("person_at_door", False)),
             "last_updated": str(data.get("last_updated", "")),
         }
     except Exception:
@@ -171,10 +177,11 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     prompt = (
         "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
-        '{"car_parked": true/false, "door_open": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
+        '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
         "Quy tắc:\n"
         "- car_parked = true nếu có xe ô tô đang đậu/dừng trước cửa hoặc trong sân (không tính xe máy/xe đạp).\n"
         "- door_open = true nếu cửa chính/cổng trước nhà đang mở (có thể nhìn thấy khoảng mở hoặc cánh cửa mở ra).\n"
+        "- person_at_door = true nếu có người đang đứng, dừng lại hoặc tiếp cận ngay trước cửa/cổng nhà (không tính người đi bộ/chạy xe thoáng qua ngoài đường xa).\n"
         "- Nếu không chắc chắn, chọn false."
     )
     payload = {
@@ -212,6 +219,7 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     return {
         "car_parked": bool(parsed.get("car_parked", False)),
         "door_open": bool(parsed.get("door_open", False)),
+        "person_at_door": bool(parsed.get("person_at_door", False)),
         "summary": str(parsed.get("summary", "")).strip(),
     }
 
@@ -230,9 +238,15 @@ def evaluate_state_events(
     elif not detected["door_open"] and prev_state["door_open"]:
         events.append("🚪 Cửa đã đóng lại.")
 
+    if detected["person_at_door"] and not prev_state.get("person_at_door", False):
+        events.append("👤 Có người đứng trước cửa.")
+    elif not detected["person_at_door"] and prev_state.get("person_at_door", False):
+        events.append("👤 Người trước cửa đã rời đi.")
+
     new_state = {
         "car_parked": detected["car_parked"],
         "door_open": detected["door_open"],
+        "person_at_door": detected["person_at_door"],
         "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     return events, new_state
@@ -308,11 +322,12 @@ def on_new_image(
         vision_state.update(new_state)
         save_vision_state(vision_state)
         print(
-            f"[AI] car_parked={detected['car_parked']} | door_open={detected['door_open']} | events={len(events)}"
+            f"[AI] car_parked={detected['car_parked']} | door_open={detected['door_open']} | "
+            f"person_at_door={detected['person_at_door']} | events={len(events)}"
         )
 
         if not events:
-            print("[AI] Không có thay đổi trạng thái (xe/cửa), bỏ qua không gửi Zalo.")
+            print("[AI] Không có thay đổi trạng thái (xe/cửa/người), bỏ qua không gửi Zalo.")
             if stats is not None:
                 stats["skipped"] += 1
             return
@@ -335,6 +350,7 @@ def on_new_image(
 def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> None:
     car_status = "Đang có xe đậu" if vision_state.get("car_parked") else "Không có xe"
     door_status = "Đang mở" if vision_state.get("door_open") else "Đang đóng"
+    person_status = "Đang có người đứng" if vision_state.get("person_at_door") else "Không có người"
     print(
         f"[SUMMARY] Cảnh báo mới: {stats['new_alarms']} | "
         f"AI kiểm tra: {stats['ai_checked']} | "
@@ -350,12 +366,13 @@ def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> No
             "| :--- | :--- |\n"
             f"| Cảnh báo mới từ Imou | **{stats['new_alarms']}** |\n"
             f"| Đã kiểm tra bằng Gemini AI | **{stats['ai_checked']}** |\n"
-            f"| Đạt yêu cầu (xe/cửa đổi trạng thái) | **{stats['matched_events']}** |\n"
+            f"| Đạt yêu cầu (xe/cửa/người đổi trạng thái) | **{stats['matched_events']}** |\n"
             f"| Bỏ qua (không liên quan) | **{stats['skipped']}** |\n"
             f"| Lỗi AI | **{stats['ai_errors']}** |\n"
             f"| Ảnh đã gửi về Zalo | **{stats['sent_zalo']}** |\n"
             f"| Trạng thái xe hiện tại | **{car_status}** |\n"
             f"| Trạng thái cửa hiện tại | **{door_status}** |\n"
+            f"| Trạng thái người trước cửa | **{person_status}** |\n"
         )
         with open(summary_path, "a", encoding="utf-8") as f:
             f.write(md + "\n")
@@ -437,10 +454,14 @@ def poll_once(
     elif (
         GEMINI_API_KEY
         and CHECK_STATE_WHEN_IDLE
-        and (vision_state.get("car_parked") or vision_state.get("door_open"))
+        and (
+            vision_state.get("car_parked")
+            or vision_state.get("door_open")
+            or vision_state.get("person_at_door")
+        )
     ):
-        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở -> chụp 1 ảnh kiểm tra lại
-        print("[INFO] Đang có trạng thái xe đậu/cửa mở, chụp 1 ảnh kiểm tra lại...")
+        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở / có người -> chụp 1 ảnh kiểm tra lại
+        print("[INFO] Đang có trạng thái xe đậu/cửa mở/có người, chụp 1 ảnh kiểm tra lại...")
         try:
             snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
             if snap_url:
