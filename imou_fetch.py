@@ -273,11 +273,15 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     prompt = (
         "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
         '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
-        "Quy tắc:\n"
-        "- car_parked = true nếu có xe ô tô đang đậu/dừng trước cửa hoặc trong sân (không tính xe máy/xe đạp).\n"
-        "- door_open = true nếu cửa chính/cổng trước nhà đang mở (có thể nhìn thấy khoảng mở hoặc cánh cửa mở ra).\n"
-        "- person_at_door = true nếu có người đang đứng, dừng lại hoặc tiếp cận ngay trước cửa/cổng nhà (không tính người đi bộ/chạy xe thoáng qua ngoài đường xa).\n"
-        "- Nếu không chắc chắn, chọn false."
+        "Bố cục khung hình nhà cần theo dõi:\n"
+        "- Cửa chính là cánh cửa sắt tối màu chạy dọc sát mép TRÁI khung hình, đối diện phần sân lát gạch đỏ.\n"
+        "- Sân nhà là vùng lát gạch đỏ vuông ở giữa và bên trái khung hình; mép trên-phải là mặt đường nhựa.\n"
+        "- Phía sau bức tường bê tông thấp và bồn cây ở góc TRÊN-TRÁI / TRÊN-GIỮA là sân và vỉa hè của nhà bên cạnh (KHÔNG thuộc nhà này).\n"
+        "Quy tắc đánh giá:\n"
+        "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trên sân gạch đỏ hoặc trên mặt đường nhựa ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe ô tô/xe máy đậu bên nhà kế bên (sau bồn cây/tường thấp ở góc trên) và không tính xe máy/xe đạp.\n"
+        "- door_open = true nếu cánh cửa sắt tối màu ở sát mép TRÁI khung hình đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
+        "- person_at_door = true nếu có người đang đứng, ngồi, dừng lại hoặc bước vào vùng sân gạch đỏ hoặc ngay sát cửa sắt mép TRÁI (không tính người đi thoáng qua ngoài xa trên đường nhựa hoặc bên nhà kế bên).\n"
+        "- Nếu thực sự không chắc chắn, chọn false."
     )
     payload = {
         "contents": [
