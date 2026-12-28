@@ -25,13 +25,13 @@ def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     client = ImouClient(API_BASE, APP_ID, APP_SECRET)
 
-    print(f"[1/3] Đang chụp thử 1 ảnh từ camera {DEVICE_ID}...")
+    print("[1/3] Đang chụp thử 1 ảnh từ camera...")
     snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
     if not snap_url:
         raise SystemExit("Không lấy được URL ảnh snapshot từ Imou.")
 
     out_file = OUTPUT_DIR / "test_snap.jpg"
-    print(f"[2/3] Đang tải ảnh về {out_file}...")
+    print("[2/3] Đang tải ảnh...")
     download_image(snap_url, out_file)
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
