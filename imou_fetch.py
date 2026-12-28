@@ -33,17 +33,28 @@ ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
-GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
-
-GITHUB_MODELS_TOKEN = os.getenv("GITHUB_MODELS_TOKEN", "").strip()
-GITHUB_MODELS_ENDPOINT = os.getenv(
-    "GITHUB_MODELS_ENDPOINT",
-    "https://models.github.ai/inference/chat/completions",
-).strip()
-GITHUB_MODELS_LIST = [
+GEMINI_FALLBACK_MODELS = [
     m.strip()
-    for m in os.getenv("GITHUB_MODELS_LIST", "openai/gpt-4.1-mini,openai/gpt-4o-mini").split(",")
+    for m in os.getenv(
+        "GEMINI_FALLBACK_MODELS",
+        os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite,gemini-3-flash-preview"),
+    ).split(",")
+    if m.strip()
+]
+GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
+GEMINI_RETRY_DELAY_SECONDS = float(os.getenv("GEMINI_RETRY_DELAY_SECONDS", "5"))
+
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_ENDPOINT = os.getenv(
+    "OPENROUTER_ENDPOINT",
+    "https://openrouter.ai/api/v1/chat/completions",
+).strip()
+OPENROUTER_MODELS_LIST = [
+    m.strip()
+    for m in os.getenv(
+        "OPENROUTER_MODELS_LIST",
+        "openrouter/free,nvidia/nemotron-3.5-super-vl:free",
+    ).split(",")
     if m.strip()
 ]
 
@@ -63,7 +74,7 @@ VISION_PROMPT = (
 
 
 def _ai_enabled() -> bool:
-    return bool(GEMINI_API_KEY or GITHUB_MODELS_TOKEN)
+    return bool(GEMINI_API_KEY or OPENROUTER_API_KEY)
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
 
@@ -216,7 +227,7 @@ def _sanitize_error_text(text: str, max_len: int = 240) -> str:
     cleaned = str(text)
     for secret in (
         GEMINI_API_KEY,
-        GITHUB_MODELS_TOKEN,
+        OPENROUTER_API_KEY,
         ZALO_BOT_TOKEN,
         ZALO_CHAT_ID,
         APP_SECRET,
@@ -339,16 +350,17 @@ def _format_openai_http_error(resp: requests.Response) -> str:
     return _sanitize_error_text(msg, max_len=240)
 
 
-def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
-    if not GITHUB_MODELS_TOKEN:
-        raise RuntimeError("Thiếu GITHUB_MODELS_TOKEN")
+def _analyze_with_openrouter(mime_type: str, img_b64: str) -> dict[str, Any]:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("Thiếu OPENROUTER_API_KEY")
     headers = {
-        "Authorization": f"Bearer {GITHUB_MODELS_TOKEN}",
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
+        "X-Title": "imou-alarm-fetcher",
     }
     last_err = ""
-    for idx, model_name in enumerate(GITHUB_MODELS_LIST):
-        payload = {
+    for idx, model_name in enumerate(OPENROUTER_MODELS_LIST):
+        payload: dict[str, Any] = {
             "model": model_name,
             "messages": [
                 {
@@ -361,21 +373,20 @@ def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
             ],
             "temperature": 0.1,
             "max_tokens": 300,
-            "response_format": {"type": "json_object"},
         }
         try:
             resp = requests.post(
-                GITHUB_MODELS_ENDPOINT,
+                OPENROUTER_ENDPOINT,
                 headers=headers,
                 json=payload,
                 timeout=GEMINI_TIMEOUT_SECONDS,
             )
         except requests.exceptions.RequestException as exc:
             last_err = _sanitize_error_text(str(exc) or type(exc).__name__)
-            if idx < len(GITHUB_MODELS_LIST) - 1:
+            if idx < len(OPENROUTER_MODELS_LIST) - 1:
                 print(
-                    f"[AI FALLBACK] GitHub Models {model_name} lỗi kết nối/timeout ({type(exc).__name__}), "
-                    f"chuyển sang {GITHUB_MODELS_LIST[idx + 1]}..."
+                    f"[AI FALLBACK] OpenRouter {model_name} lỗi kết nối/timeout ({type(exc).__name__}), "
+                    f"chuyển sang {OPENROUTER_MODELS_LIST[idx + 1]}..."
                 )
                 continue
             raise RuntimeError(last_err)
@@ -391,48 +402,43 @@ def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
                         if isinstance(part, dict)
                     )
                 if not str(content).strip():
-                    raise RuntimeError(f"GitHub Models {model_name} trả về content rỗng")
+                    raise RuntimeError(f"OpenRouter {model_name} trả về content rỗng")
                 parsed = _parse_json_object(str(content))
                 return {
                     "car_parked": bool(parsed.get("car_parked", False)),
                     "door_open": bool(parsed.get("door_open", False)),
                     "person_at_door": bool(parsed.get("person_at_door", False)),
                     "summary": str(parsed.get("summary", "")).strip(),
-                    "model": f"github:{model_name}",
+                    "model": f"openrouter:{model_name}",
                 }
             except Exception as exc:
                 ct = resp.headers.get("Content-Type", "")
                 preview = _sanitize_error_text(resp.text[:120], max_len=120) if resp.text else "<empty>"
                 last_err = _sanitize_error_text(
-                    f"GitHub Models {model_name} HTTP 200 parse lỗi (ct={ct}, len={len(resp.text)}): {exc} | body={preview}",
+                    f"OpenRouter {model_name} HTTP 200 parse lỗi (ct={ct}, len={len(resp.text)}): {exc} | body={preview}",
                     max_len=240,
                 )
-                if idx < len(GITHUB_MODELS_LIST) - 1:
-                    print(f"[AI FALLBACK] {last_err}, chuyển sang {GITHUB_MODELS_LIST[idx + 1]}...")
+                if idx < len(OPENROUTER_MODELS_LIST) - 1:
+                    print(f"[AI FALLBACK] {last_err}, chuyển sang {OPENROUTER_MODELS_LIST[idx + 1]}...")
                     continue
                 raise RuntimeError(last_err)
         last_err = _format_openai_http_error(resp)
-        if idx < len(GITHUB_MODELS_LIST) - 1 and resp.status_code in (400, 404, 429, 500, 502, 503, 504):
+        if idx < len(OPENROUTER_MODELS_LIST) - 1 and resp.status_code in (400, 404, 429, 500, 502, 503, 504):
             print(
-                f"[AI FALLBACK] GitHub Models {model_name} trả về HTTP {resp.status_code}, "
-                f"chuyển sang {GITHUB_MODELS_LIST[idx + 1]}..."
+                f"[AI FALLBACK] OpenRouter {model_name} trả về HTTP {resp.status_code}, "
+                f"chuyển sang {OPENROUTER_MODELS_LIST[idx + 1]}..."
             )
             continue
         raise RuntimeError(last_err)
-    raise RuntimeError(last_err or "GitHub Models không phản hồi thành công")
+    raise RuntimeError(last_err or "OpenRouter không phản hồi thành công")
 
 
-def analyze_image_with_gemini(
-    image_path: Path, force_github_models: bool = False
-) -> dict[str, Any] | None:
+def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     if not _ai_enabled():
         return None
     raw_bytes = image_path.read_bytes()
     mime_type = _detect_image_mime(raw_bytes)
     img_b64 = base64.b64encode(raw_bytes).decode("ascii")
-
-    if force_github_models:
-        return _analyze_with_github_models(mime_type, img_b64)
 
     gemini_err = ""
     if GEMINI_API_KEY:
@@ -451,77 +457,90 @@ def analyze_image_with_gemini(
                 "temperature": 0.1,
             },
         }
-        models_to_try = [GEMINI_MODEL]
-        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-            models_to_try.append(GEMINI_FALLBACK_MODEL)
+        models_to_try = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
+        transient_codes = (500, 502, 503, 504)
+        fallback_codes = (404, 429, 500, 502, 503, 504)
 
-        for m_idx, model_name in enumerate(models_to_try):
-            if GEMINI_API_KEY.startswith("AQ."):
-                endpoints = [
-                    f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent",
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                ]
-            else:
-                endpoints = [
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                ]
+        for retry_round in range(2):
+            saw_transient = False
+            for m_idx, model_name in enumerate(models_to_try):
+                if GEMINI_API_KEY.startswith("AQ."):
+                    endpoints = [
+                        f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent",
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                    ]
+                else:
+                    endpoints = [
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                    ]
 
-            for idx, url in enumerate(endpoints):
-                try:
-                    resp = requests.post(
-                        url,
-                        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                        json=payload,
-                        timeout=GEMINI_TIMEOUT_SECONDS,
-                    )
-                except requests.exceptions.RequestException as exc:
-                    gemini_err = _sanitize_error_text(str(exc) or type(exc).__name__)
-                    if m_idx < len(models_to_try) - 1:
+                try_next_model = False
+                for idx, url in enumerate(endpoints):
+                    try:
+                        resp = requests.post(
+                            url,
+                            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                            json=payload,
+                            timeout=GEMINI_TIMEOUT_SECONDS,
+                        )
+                    except requests.exceptions.RequestException as exc:
+                        gemini_err = _sanitize_error_text(str(exc) or type(exc).__name__)
+                        saw_transient = True
+                        if m_idx < len(models_to_try) - 1:
+                            print(
+                                f"[AI FALLBACK] Model {model_name} bị lỗi kết nối/timeout ({type(exc).__name__}), "
+                                f"tự chuyển sang {models_to_try[m_idx + 1]}..."
+                            )
+                            try_next_model = True
+                        break
+                    if resp.status_code == 200:
+                        parsed = _extract_gemini_json(resp.json())
+                        return {
+                            "car_parked": bool(parsed.get("car_parked", False)),
+                            "door_open": bool(parsed.get("door_open", False)),
+                            "person_at_door": bool(parsed.get("person_at_door", False)),
+                            "summary": str(parsed.get("summary", "")).strip(),
+                            "model": model_name,
+                        }
+                    gemini_err = _format_gemini_http_error(resp)
+                    if resp.status_code in transient_codes:
+                        saw_transient = True
+                    if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
+                        continue
+                    if m_idx < len(models_to_try) - 1 and resp.status_code in fallback_codes:
                         print(
-                            f"[AI FALLBACK] Model {model_name} bị lỗi kết nối/timeout ({type(exc).__name__}), "
+                            f"[AI FALLBACK] Model {model_name} trả về HTTP {resp.status_code}, "
                             f"tự chuyển sang {models_to_try[m_idx + 1]}..."
                         )
+                        try_next_model = True
                         break
                     break
-                if resp.status_code == 200:
-                    parsed = _extract_gemini_json(resp.json())
-                    return {
-                        "car_parked": bool(parsed.get("car_parked", False)),
-                        "door_open": bool(parsed.get("door_open", False)),
-                        "person_at_door": bool(parsed.get("person_at_door", False)),
-                        "summary": str(parsed.get("summary", "")).strip(),
-                        "model": model_name,
-                    }
-                gemini_err = _format_gemini_http_error(resp)
-                if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
-                    continue
-                if m_idx < len(models_to_try) - 1 and resp.status_code in (404, 429, 500, 502, 503, 504):
-                    print(
-                        f"[AI FALLBACK] Model {model_name} trả về HTTP {resp.status_code}, "
-                        f"tự chuyển sang {models_to_try[m_idx + 1]}..."
-                    )
+                if not try_next_model and m_idx < len(models_to_try) - 1 and not saw_transient:
                     break
-                break
-            else:
+            if retry_round == 0 and saw_transient:
+                print(
+                    f"[AI RETRY] Tất cả model Gemini đang quá tải tạm thời, "
+                    f"đợi {GEMINI_RETRY_DELAY_SECONDS:g}s rồi thử lại..."
+                )
+                time.sleep(GEMINI_RETRY_DELAY_SECONDS)
                 continue
-            if gemini_err and m_idx == len(models_to_try) - 1:
-                break
+            break
 
-    if GITHUB_MODELS_TOKEN:
+    if OPENROUTER_API_KEY:
         if gemini_err:
             print(
                 f"[AI FALLBACK] Google Gemini không khả dụng ({gemini_err[:100]}), "
-                "tự chuyển sang GitHub Models..."
+                "tự chuyển sang OpenRouter (free)..."
             )
         try:
-            return _analyze_with_github_models(mime_type, img_b64)
-        except Exception as gh_exc:
-            gh_err = _sanitize_error_text(str(gh_exc) or type(gh_exc).__name__)
+            return _analyze_with_openrouter(mime_type, img_b64)
+        except Exception as or_exc:
+            or_err = _sanitize_error_text(str(or_exc) or type(or_exc).__name__)
             if gemini_err:
                 raise RuntimeError(
-                    _sanitize_error_text(f"Gemini: {gemini_err} | GitHub Models: {gh_err}", max_len=280)
+                    _sanitize_error_text(f"Gemini: {gemini_err} | OpenRouter: {or_err}", max_len=280)
                 )
-            raise RuntimeError(gh_err)
+            raise RuntimeError(or_err)
 
     raise RuntimeError(gemini_err or "AI API không phản hồi thành công")
 
@@ -880,9 +899,8 @@ def poll_once(
 def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
     now = now_camera()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
-    force_gh = os.getenv("FORCE_GITHUB_MODELS", "false").lower() == "true"
     stats: dict[str, Any] = {
-        "scan_window": f"{'test_github_ai' if force_gh else 'test_ai'} @ {now_str}",
+        "scan_window": f"test_ai @ {now_str}",
         "new_alarms": 1,
         "ai_checked": 0,
         "ai_summary": "",
@@ -892,10 +910,7 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
         "last_ai_error": "",
         "sent_zalo": 0,
     }
-    print(
-        "[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để test "
-        f"{'GitHub Models AI' if force_gh else 'Gemini AI'}..."
-    )
+    print("[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để test AI...")
     try:
         snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
         if not snap_url:
@@ -911,13 +926,9 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
         write_run_summary(stats, vision_state)
         return
 
-    if force_gh and not GITHUB_MODELS_TOKEN:
-        stats["ai_errors"] = 1
-        stats["last_ai_error"] = "Thiếu GITHUB_MODELS_TOKEN"
-        print("[AI ERROR] Thiếu GITHUB_MODELS_TOKEN")
-    elif _ai_enabled():
+    if _ai_enabled():
         try:
-            detected = analyze_image_with_gemini(out_file, force_github_models=force_gh)
+            detected = analyze_image_with_gemini(out_file)
             if not detected:
                 raise RuntimeError("Không nhận được kết quả hợp lệ từ AI.")
             stats["ai_checked"] = 1
@@ -934,8 +945,8 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
             print(f"[AI ERROR] AI phân tích lỗi: {err_detail}")
     else:
         stats["ai_errors"] = 1
-        stats["last_ai_error"] = "Thiếu GEMINI_API_KEY và GITHUB_MODELS_TOKEN"
-        print("[AI ERROR] Thiếu GEMINI_API_KEY và GITHUB_MODELS_TOKEN")
+        stats["last_ai_error"] = "Thiếu GEMINI_API_KEY và OPENROUTER_API_KEY"
+        print("[AI ERROR] Thiếu GEMINI_API_KEY và OPENROUTER_API_KEY")
 
     write_run_summary(stats, vision_state)
 
@@ -951,12 +962,12 @@ def main() -> None:
 
     print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
     ai_label = "TẮT"
-    if GEMINI_API_KEY and GITHUB_MODELS_TOKEN:
-        ai_label = f"BẬT ({GEMINI_MODEL} + GitHub Models)"
+    if GEMINI_API_KEY and OPENROUTER_API_KEY:
+        ai_label = f"BẬT ({GEMINI_MODEL} + OpenRouter)"
     elif GEMINI_API_KEY:
         ai_label = f"BẬT ({GEMINI_MODEL})"
-    elif GITHUB_MODELS_TOKEN:
-        ai_label = "BẬT (GitHub Models)"
+    elif OPENROUTER_API_KEY:
+        ai_label = "BẬT (OpenRouter)"
     print(
         f"[START] AI lọc: {ai_label} | "
         f"Chế độ: {'test AI' if test_ai else ('1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s')}"

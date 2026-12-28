@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = test AI chính, test_github_ai = test dự phòng GitHub Models)"
+        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = chụp thử & test AI)"
         required: true
         default: "alarm"
         type: choice
@@ -13,11 +13,9 @@ on:
           - alarm
           - test_snap
           - test_ai
-          - test_github_ai
 
 permissions:
   contents: read
-  models: read
 
 concurrency:
   group: imou-alarm-check
@@ -62,8 +60,9 @@ jobs:
           ZALO_CHAT_ID: ${{ secrets.ZALO_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-3.5-flash' }}
-          GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_MODELS_LIST: ${{ secrets.GITHUB_MODELS_LIST || 'openai/gpt-4.1-mini,openai/gpt-4o-mini' }}
+          GEMINI_FALLBACK_MODELS: ${{ secrets.GEMINI_FALLBACK_MODELS || 'gemini-3.5-flash-lite,gemini-3-flash-preview' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODELS_LIST: ${{ secrets.OPENROUTER_MODELS_LIST || 'openrouter/free,nvidia/nemotron-3.5-super-vl:free' }}
           IDLE_SCAN_MINUTES: ${{ secrets.IDLE_SCAN_MINUTES || '5' }}
           LOOKBACK_MINUTES: "60"
           RUN_ONCE: "true"
@@ -72,8 +71,6 @@ jobs:
             python test_send.py
           elif [ "${{ inputs.mode }}" = "test_ai" ]; then
             TEST_AI_SNAP=true python imou_fetch.py
-          elif [ "${{ inputs.mode }}" = "test_github_ai" ]; then
-            TEST_AI_SNAP=true FORCE_GITHUB_MODELS=true python imou_fetch.py
           else
             python imou_fetch.py
           fi
