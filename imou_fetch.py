@@ -35,6 +35,35 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
+
+GITHUB_MODELS_TOKEN = os.getenv("GITHUB_MODELS_TOKEN", "").strip()
+GITHUB_MODELS_ENDPOINT = os.getenv(
+    "GITHUB_MODELS_ENDPOINT",
+    "https://models.github.ai/inference/chat/completions",
+).strip()
+GITHUB_MODELS_LIST = [
+    m.strip()
+    for m in os.getenv("GITHUB_MODELS_LIST", "openai/gpt-4.1-mini,openai/gpt-4o-mini").split(",")
+    if m.strip()
+]
+
+VISION_PROMPT = (
+    "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
+    '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
+    "Bố cục khung hình nhà cần theo dõi:\n"
+    "- Cửa chính là cánh cửa sắt tối màu chạy dọc sát mép TRÁI khung hình, đối diện phần sân lát gạch đỏ.\n"
+    "- Sân nhà là vùng lát gạch đỏ vuông ở giữa và bên trái khung hình; mép trên-phải là mặt đường nhựa.\n"
+    "- Phía sau bức tường bê tông thấp và bồn cây ở góc TRÊN-TRÁI / TRÊN-GIỮA là sân và vỉa hè của nhà bên cạnh (KHÔNG thuộc nhà này).\n"
+    "Quy tắc đánh giá:\n"
+    "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trên sân gạch đỏ hoặc trên mặt đường nhựa ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe ô tô/xe máy đậu bên nhà kế bên (sau bồn cây/tường thấp ở góc trên) và không tính xe máy/xe đạp.\n"
+    "- door_open = true nếu cánh cửa sắt tối màu ở sát mép TRÁI khung hình đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
+    "- person_at_door = true nếu có người đang đứng, ngồi, dừng lại hoặc bước vào vùng sân gạch đỏ hoặc ngay sát cửa sắt mép TRÁI (không tính người đi thoáng qua ngoài xa trên đường nhựa hoặc bên nhà kế bên).\n"
+    "- Nếu thực sự không chắc chắn, chọn false."
+)
+
+
+def _ai_enabled() -> bool:
+    return bool(GEMINI_API_KEY or GITHUB_MODELS_TOKEN)
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
 
@@ -187,6 +216,7 @@ def _sanitize_error_text(text: str, max_len: int = 240) -> str:
     cleaned = str(text)
     for secret in (
         GEMINI_API_KEY,
+        GITHUB_MODELS_TOKEN,
         ZALO_BOT_TOKEN,
         ZALO_CHAT_ID,
         APP_SECRET,
@@ -261,107 +291,223 @@ def _extract_gemini_json(body: dict[str, Any]) -> dict[str, Any]:
                     break
     if not text:
         raise RuntimeError("Gemini không trả về nội dung JSON")
+    return _parse_json_object(text)
 
-    if text.startswith("```"):
-        lines = text.splitlines()
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
         if lines and lines[0].startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
-        text = "\n".join(lines).strip()
-
-    parsed = json.loads(text)
+        cleaned = "\n".join(lines).strip()
+    parsed = json.loads(cleaned)
     if not isinstance(parsed, dict):
-        raise RuntimeError("Kết quả Gemini không phải JSON object")
+        raise RuntimeError("Kết quả AI không phải JSON object")
     return parsed
 
 
-def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
-    if not GEMINI_API_KEY:
+def _format_openai_http_error(resp: requests.Response) -> str:
+    status_code = resp.status_code
+    err_code = ""
+    err_msg = ""
+    try:
+        body = resp.json()
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            err_code = str(err.get("code", "")).strip()
+            err_msg = str(err.get("message", "")).strip()
+        elif isinstance(body, dict) and body.get("message"):
+            err_msg = str(body["message"]).strip()
+    except Exception:
+        err_msg = resp.text or f"HTTP {status_code}"
+    head = f"HTTP {status_code}"
+    if err_code:
+        head += f" ({err_code})"
+    msg = f"{head}: {err_msg}" if err_msg else head
+    return _sanitize_error_text(msg, max_len=240)
+
+
+def _analyze_with_github_models(mime_type: str, img_b64: str) -> dict[str, Any]:
+    if not GITHUB_MODELS_TOKEN:
+        raise RuntimeError("Thiếu GITHUB_MODELS_TOKEN")
+    headers = {
+        "Authorization": f"Bearer {GITHUB_MODELS_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+    }
+    last_err = ""
+    for idx, model_name in enumerate(GITHUB_MODELS_LIST):
+        payload = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{img_b64}"}},
+                    ],
+                }
+            ],
+            "temperature": 0.1,
+            "max_tokens": 300,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            resp = requests.post(
+                GITHUB_MODELS_ENDPOINT,
+                headers=headers,
+                json=payload,
+                timeout=GEMINI_TIMEOUT_SECONDS,
+            )
+        except requests.exceptions.RequestException as exc:
+            last_err = _sanitize_error_text(str(exc) or type(exc).__name__)
+            if idx < len(GITHUB_MODELS_LIST) - 1:
+                print(
+                    f"[AI FALLBACK] GitHub Models {model_name} lỗi kết nối/timeout ({type(exc).__name__}), "
+                    f"chuyển sang {GITHUB_MODELS_LIST[idx + 1]}..."
+                )
+                continue
+            raise RuntimeError(last_err)
+        if resp.status_code == 200:
+            body = resp.json()
+            choices = body.get("choices") or []
+            content = choices[0].get("message", {}).get("content", "") if choices else ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text", ""))
+                    for part in content
+                    if isinstance(part, dict)
+                )
+            if not str(content).strip():
+                last_err = f"GitHub Models {model_name} trả về rỗng"
+                if idx < len(GITHUB_MODELS_LIST) - 1:
+                    continue
+                raise RuntimeError(last_err)
+            parsed = _parse_json_object(str(content))
+            return {
+                "car_parked": bool(parsed.get("car_parked", False)),
+                "door_open": bool(parsed.get("door_open", False)),
+                "person_at_door": bool(parsed.get("person_at_door", False)),
+                "summary": str(parsed.get("summary", "")).strip(),
+                "model": f"github:{model_name}",
+            }
+        last_err = _format_openai_http_error(resp)
+        if idx < len(GITHUB_MODELS_LIST) - 1 and resp.status_code in (400, 404, 429, 500, 502, 503, 504):
+            print(
+                f"[AI FALLBACK] GitHub Models {model_name} trả về HTTP {resp.status_code}, "
+                f"chuyển sang {GITHUB_MODELS_LIST[idx + 1]}..."
+            )
+            continue
+        raise RuntimeError(last_err)
+    raise RuntimeError(last_err or "GitHub Models không phản hồi thành công")
+
+
+def analyze_image_with_gemini(
+    image_path: Path, force_github_models: bool = False
+) -> dict[str, Any] | None:
+    if not _ai_enabled():
         return None
     raw_bytes = image_path.read_bytes()
     mime_type = _detect_image_mime(raw_bytes)
     img_b64 = base64.b64encode(raw_bytes).decode("ascii")
-    prompt = (
-        "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
-        '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
-        "Bố cục khung hình nhà cần theo dõi:\n"
-        "- Cửa chính là cánh cửa sắt tối màu chạy dọc sát mép TRÁI khung hình, đối diện phần sân lát gạch đỏ.\n"
-        "- Sân nhà là vùng lát gạch đỏ vuông ở giữa và bên trái khung hình; mép trên-phải là mặt đường nhựa.\n"
-        "- Phía sau bức tường bê tông thấp và bồn cây ở góc TRÊN-TRÁI / TRÊN-GIỮA là sân và vỉa hè của nhà bên cạnh (KHÔNG thuộc nhà này).\n"
-        "Quy tắc đánh giá:\n"
-        "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trên sân gạch đỏ hoặc trên mặt đường nhựa ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe ô tô/xe máy đậu bên nhà kế bên (sau bồn cây/tường thấp ở góc trên) và không tính xe máy/xe đạp.\n"
-        "- door_open = true nếu cánh cửa sắt tối màu ở sát mép TRÁI khung hình đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
-        "- person_at_door = true nếu có người đang đứng, ngồi, dừng lại hoặc bước vào vùng sân gạch đỏ hoặc ngay sát cửa sắt mép TRÁI (không tính người đi thoáng qua ngoài xa trên đường nhựa hoặc bên nhà kế bên).\n"
-        "- Nếu thực sự không chắc chắn, chọn false."
-    )
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {"inlineData": {"mimeType": mime_type, "data": img_b64}},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.1,
-        },
-    }
-    models_to_try = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models_to_try.append(GEMINI_FALLBACK_MODEL)
 
-    last_err = ""
-    for m_idx, model_name in enumerate(models_to_try):
-        if GEMINI_API_KEY.startswith("AQ."):
-            endpoints = [
-                f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent",
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            ]
-        else:
-            endpoints = [
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            ]
+    if force_github_models:
+        return _analyze_with_github_models(mime_type, img_b64)
 
-        for idx, url in enumerate(endpoints):
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=GEMINI_TIMEOUT_SECONDS,
-                )
-            except requests.exceptions.RequestException as exc:
-                last_err = _sanitize_error_text(str(exc) or type(exc).__name__)
-                if m_idx < len(models_to_try) - 1:
+    gemini_err = ""
+    if GEMINI_API_KEY:
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": VISION_PROMPT},
+                        {"inlineData": {"mimeType": mime_type, "data": img_b64}},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.1,
+            },
+        }
+        models_to_try = [GEMINI_MODEL]
+        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+            models_to_try.append(GEMINI_FALLBACK_MODEL)
+
+        for m_idx, model_name in enumerate(models_to_try):
+            if GEMINI_API_KEY.startswith("AQ."):
+                endpoints = [
+                    f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model_name}:generateContent",
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                ]
+            else:
+                endpoints = [
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                ]
+
+            for idx, url in enumerate(endpoints):
+                try:
+                    resp = requests.post(
+                        url,
+                        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=GEMINI_TIMEOUT_SECONDS,
+                    )
+                except requests.exceptions.RequestException as exc:
+                    gemini_err = _sanitize_error_text(str(exc) or type(exc).__name__)
+                    if m_idx < len(models_to_try) - 1:
+                        print(
+                            f"[AI FALLBACK] Model {model_name} bị lỗi kết nối/timeout ({type(exc).__name__}), "
+                            f"tự chuyển sang {models_to_try[m_idx + 1]}..."
+                        )
+                        break
+                    break
+                if resp.status_code == 200:
+                    parsed = _extract_gemini_json(resp.json())
+                    return {
+                        "car_parked": bool(parsed.get("car_parked", False)),
+                        "door_open": bool(parsed.get("door_open", False)),
+                        "person_at_door": bool(parsed.get("person_at_door", False)),
+                        "summary": str(parsed.get("summary", "")).strip(),
+                        "model": model_name,
+                    }
+                gemini_err = _format_gemini_http_error(resp)
+                if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
+                    continue
+                if m_idx < len(models_to_try) - 1 and resp.status_code in (404, 429, 500, 502, 503, 504):
                     print(
-                        f"[AI FALLBACK] Model {model_name} bị lỗi kết nối/timeout ({type(exc).__name__}), "
+                        f"[AI FALLBACK] Model {model_name} trả về HTTP {resp.status_code}, "
                         f"tự chuyển sang {models_to_try[m_idx + 1]}..."
                     )
                     break
-                raise RuntimeError(last_err)
-            if resp.status_code == 200:
-                parsed = _extract_gemini_json(resp.json())
-                return {
-                    "car_parked": bool(parsed.get("car_parked", False)),
-                    "door_open": bool(parsed.get("door_open", False)),
-                    "person_at_door": bool(parsed.get("person_at_door", False)),
-                    "summary": str(parsed.get("summary", "")).strip(),
-                }
-            last_err = _format_gemini_http_error(resp)
-            if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
-                continue
-            if m_idx < len(models_to_try) - 1 and resp.status_code in (404, 429, 500, 502, 503, 504):
-                print(
-                    f"[AI FALLBACK] Model {model_name} trả về HTTP {resp.status_code}, "
-                    f"tự chuyển sang {models_to_try[m_idx + 1]}..."
-                )
                 break
-            raise RuntimeError(last_err)
-    raise RuntimeError(last_err or "Gemini API không phản hồi thành công")
+            else:
+                continue
+            if gemini_err and m_idx == len(models_to_try) - 1:
+                break
+
+    if GITHUB_MODELS_TOKEN:
+        if gemini_err:
+            print(
+                f"[AI FALLBACK] Google Gemini không khả dụng ({gemini_err[:100]}), "
+                "tự chuyển sang GitHub Models..."
+            )
+        try:
+            return _analyze_with_github_models(mime_type, img_b64)
+        except Exception as gh_exc:
+            gh_err = _sanitize_error_text(str(gh_exc) or type(gh_exc).__name__)
+            if gemini_err:
+                raise RuntimeError(
+                    _sanitize_error_text(f"Gemini: {gemini_err} | GitHub Models: {gh_err}", max_len=280)
+                )
+            raise RuntimeError(gh_err)
+
+    raise RuntimeError(gemini_err or "AI API không phản hồi thành công")
 
 
 def evaluate_state_events(
@@ -470,7 +616,7 @@ def on_new_image(
     if not (ZALO_BOT_TOKEN and ZALO_CHAT_ID):
         return
 
-    if GEMINI_API_KEY:
+    if _ai_enabled():
         try:
             detected = analyze_image_with_gemini(image_path)
         except Exception as exc:
@@ -491,6 +637,7 @@ def on_new_image(
         if stats is not None:
             stats["ai_checked"] += 1
             stats["ai_summary"] = (
+                f"[{detected.get('model', GEMINI_MODEL)}] "
                 f"xe={detected['car_parked']}, cửa={detected['door_open']}, "
                 f"người={detected['person_at_door']} — {detected['summary']}"
             )
@@ -593,7 +740,7 @@ def validate_config() -> None:
 def _should_run_idle_ai_scan(
     vision_state: dict[str, Any], now: datetime, run_once: bool = False
 ) -> tuple[bool, str]:
-    if not (GEMINI_API_KEY and CHECK_STATE_WHEN_IDLE):
+    if not (_ai_enabled() and CHECK_STATE_WHEN_IDLE):
         return False, ""
     if (
         vision_state.get("car_parked")
@@ -669,7 +816,7 @@ def poll_once(
             print(f"[WARN] Cảnh báo ({ts_label}) không lấy được URL ảnh.")
         else:
             # Nếu bật AI thì chỉ cần kiểm tra 1 ảnh đại diện cho mỗi cảnh báo để tiết kiệm quota
-            selected_urls = urls[:1] if GEMINI_API_KEY else urls
+            selected_urls = urls[:1] if _ai_enabled() else urls
             for idx, url in enumerate(selected_urls, start=1):
                 out_file = OUTPUT_DIR / f"{ts_safe}_{alarm_id}_{idx}.jpg"
                 try:
@@ -717,8 +864,9 @@ def poll_once(
 def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
     now = now_camera()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    force_gh = os.getenv("FORCE_GITHUB_MODELS", "false").lower() == "true"
     stats: dict[str, Any] = {
-        "scan_window": f"test_ai @ {now_str}",
+        "scan_window": f"{'test_github_ai' if force_gh else 'test_ai'} @ {now_str}",
         "new_alarms": 1,
         "ai_checked": 0,
         "ai_summary": "",
@@ -728,7 +876,10 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
         "last_ai_error": "",
         "sent_zalo": 0,
     }
-    print("[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để test Gemini AI...")
+    print(
+        "[INFO] Đang chụp 1 ảnh trực tiếp không mã hóa từ camera để test "
+        f"{'GitHub Models AI' if force_gh else 'Gemini AI'}..."
+    )
     try:
         snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
         if not snap_url:
@@ -744,13 +895,18 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
         write_run_summary(stats, vision_state)
         return
 
-    if GEMINI_API_KEY:
+    if force_gh and not GITHUB_MODELS_TOKEN:
+        stats["ai_errors"] = 1
+        stats["last_ai_error"] = "Thiếu GITHUB_MODELS_TOKEN"
+        print("[AI ERROR] Thiếu GITHUB_MODELS_TOKEN")
+    elif _ai_enabled():
         try:
-            detected = analyze_image_with_gemini(out_file)
+            detected = analyze_image_with_gemini(out_file, force_github_models=force_gh)
             if not detected:
-                raise RuntimeError("Không nhận được kết quả hợp lệ từ Gemini.")
+                raise RuntimeError("Không nhận được kết quả hợp lệ từ AI.")
             stats["ai_checked"] = 1
             stats["ai_summary"] = (
+                f"[{detected.get('model', GEMINI_MODEL)}] "
                 f"xe={detected['car_parked']}, cửa={detected['door_open']}, "
                 f"người={detected['person_at_door']} — {detected['summary']}"
             )
@@ -759,11 +915,11 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
             err_detail = _sanitize_error_text(str(exc) or type(exc).__name__)
             stats["ai_errors"] = 1
             stats["last_ai_error"] = err_detail
-            print(f"[AI ERROR] Gemini phân tích lỗi: {err_detail}")
+            print(f"[AI ERROR] AI phân tích lỗi: {err_detail}")
     else:
         stats["ai_errors"] = 1
-        stats["last_ai_error"] = "Thiếu GEMINI_API_KEY"
-        print("[AI ERROR] Thiếu GEMINI_API_KEY")
+        stats["last_ai_error"] = "Thiếu GEMINI_API_KEY và GITHUB_MODELS_TOKEN"
+        print("[AI ERROR] Thiếu GEMINI_API_KEY và GITHUB_MODELS_TOKEN")
 
     write_run_summary(stats, vision_state)
 
@@ -778,8 +934,15 @@ def main() -> None:
     test_ai = os.getenv("TEST_AI_SNAP", "false").lower() == "true"
 
     print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
+    ai_label = "TẮT"
+    if GEMINI_API_KEY and GITHUB_MODELS_TOKEN:
+        ai_label = f"BẬT ({GEMINI_MODEL} + GitHub Models)"
+    elif GEMINI_API_KEY:
+        ai_label = f"BẬT ({GEMINI_MODEL})"
+    elif GITHUB_MODELS_TOKEN:
+        ai_label = "BẬT (GitHub Models)"
     print(
-        f"[START] AI lọc: {'BẬT (' + GEMINI_MODEL + ')' if GEMINI_API_KEY else 'TẮT'} | "
+        f"[START] AI lọc: {ai_label} | "
         f"Chế độ: {'test AI' if test_ai else ('1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s')}"
     )
 
