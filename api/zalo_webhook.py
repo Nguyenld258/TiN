@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+import re
 import sys
 import tempfile
 import unicodedata
@@ -33,13 +34,19 @@ from imou_fetch import (  # noqa: E402
 SNAP_TRIGGERS = (
     "xem anh",
     "chup anh",
-    "/xemanh",
-    "/snap",
+    "gui anh",
+    "xin anh",
+    "xem hinh",
+    "chup hinh",
+    "gui hinh",
     "xem cam",
     "xem camera",
     "chup cam",
-    "gui anh",
+    "/xemanh",
+    "/snap",
 )
+
+SHORT_SNAP_WORDS = {"anh", "hinh", "cam", "camera", "chup", "snap"}
 
 CHAT_ID_TRIGGERS = (
     "/chatid",
@@ -59,7 +66,18 @@ def _strip_accents(text: str) -> str:
 
 def _is_snap_request(text: str) -> bool:
     norm = _strip_accents(text)
-    return any(trigger in norm for trigger in SNAP_TRIGGERS)
+    if any(trigger in norm for trigger in SNAP_TRIGGERS):
+        return True
+    without_mentions = re.sub(r"@\S+", " ", norm)
+    clean = " ".join(re.sub(r"[^\w\s]", " ", without_mentions).split())
+    if not clean:
+        return False
+    words = clean.split()
+    if clean == "xem":
+        return True
+    if len(words) <= 3 and any(w in SHORT_SNAP_WORDS for w in words):
+        return True
+    return False
 
 
 def _is_chat_id_request(text: str) -> bool:
