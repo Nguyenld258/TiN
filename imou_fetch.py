@@ -274,7 +274,12 @@ def send_photo_to_zalo(image_path: Path, caption: str) -> bool:
     return True
 
 
-def on_new_image(image_path: Path, alarm: dict[str, Any], vision_state: dict[str, Any]) -> None:
+def on_new_image(
+    image_path: Path,
+    alarm: dict[str, Any],
+    vision_state: dict[str, Any],
+    stats: dict[str, int] | None = None,
+) -> None:
     alarm_time = alarm.get("localDate") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[SAVED] Đã lưu 1 ảnh cảnh báo mới | time={alarm_time}")
 
@@ -286,11 +291,18 @@ def on_new_image(image_path: Path, alarm: dict[str, Any], vision_state: dict[str
             detected = analyze_image_with_gemini(image_path)
         except Exception as exc:
             print(f"[AI ERROR] Gemini phân tích lỗi: {type(exc).__name__}")
+            if stats is not None:
+                stats["ai_errors"] += 1
             return
 
         if not detected:
             print("[AI] Không nhận được kết quả hợp lệ từ Gemini.")
+            if stats is not None:
+                stats["ai_errors"] += 1
             return
+
+        if stats is not None:
+            stats["ai_checked"] += 1
 
         events, new_state = evaluate_state_events(vision_state, detected)
         vision_state.update(new_state)
@@ -301,7 +313,12 @@ def on_new_image(image_path: Path, alarm: dict[str, Any], vision_state: dict[str
 
         if not events:
             print("[AI] Không có thay đổi trạng thái (xe/cửa), bỏ qua không gửi Zalo.")
+            if stats is not None:
+                stats["skipped"] += 1
             return
+
+        if stats is not None:
+            stats["matched_events"] += len(events)
 
         summary_line = f"\nMô tả: {detected['summary']}" if detected.get("summary") else ""
         caption = "\n".join(events) + f"\nThời gian: {alarm_time}{summary_line}"
@@ -309,9 +326,39 @@ def on_new_image(image_path: Path, alarm: dict[str, Any], vision_state: dict[str
         caption = f"Cảnh báo Imou\nThời gian: {alarm_time}"
 
     try:
-        send_photo_to_zalo(image_path, caption)
+        if send_photo_to_zalo(image_path, caption) and stats is not None:
+            stats["sent_zalo"] += 1
     except Exception as exc:
         print(f"[ZALO ERROR] Không gửi được ảnh về Zalo: {exc}")
+
+
+def write_run_summary(stats: dict[str, int], vision_state: dict[str, Any]) -> None:
+    car_status = "Đang có xe đậu" if vision_state.get("car_parked") else "Không có xe"
+    door_status = "Đang mở" if vision_state.get("door_open") else "Đang đóng"
+    print(
+        f"[SUMMARY] Cảnh báo mới: {stats['new_alarms']} | "
+        f"AI kiểm tra: {stats['ai_checked']} | "
+        f"Đạt yêu cầu: {stats['matched_events']} | "
+        f"Bỏ qua: {stats['skipped']} | "
+        f"Đã gửi Zalo: {stats['sent_zalo']}"
+    )
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        md = (
+            "### Báo cáo quét Imou\n\n"
+            "| Mục | Số lượng / Trạng thái |\n"
+            "| :--- | :--- |\n"
+            f"| Cảnh báo mới từ Imou | **{stats['new_alarms']}** |\n"
+            f"| Đã kiểm tra bằng Gemini AI | **{stats['ai_checked']}** |\n"
+            f"| Đạt yêu cầu (xe/cửa đổi trạng thái) | **{stats['matched_events']}** |\n"
+            f"| Bỏ qua (không liên quan) | **{stats['skipped']}** |\n"
+            f"| Lỗi AI | **{stats['ai_errors']}** |\n"
+            f"| Ảnh đã gửi về Zalo | **{stats['sent_zalo']}** |\n"
+            f"| Trạng thái xe hiện tại | **{car_status}** |\n"
+            f"| Trạng thái cửa hiện tại | **{door_status}** |\n"
+        )
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(md + "\n")
 
 
 def validate_config() -> None:
@@ -331,7 +378,12 @@ def validate_config() -> None:
         )
 
 
-def poll_once(client: ImouClient, seen: set[str], vision_state: dict[str, Any]) -> int:
+def poll_once(
+    client: ImouClient,
+    seen: set[str],
+    vision_state: dict[str, Any],
+    stats: dict[str, int] | None = None,
+) -> int:
     now = datetime.now()
     begin_dt = now - timedelta(minutes=LOOKBACK_MINUTES)
     begin_str = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -346,6 +398,8 @@ def poll_once(client: ImouClient, seen: set[str], vision_state: dict[str, Any]) 
             continue
 
         new_count += 1
+        if stats is not None:
+            stats["new_alarms"] += 1
         urls: list[str] = []
         pic_array = alarm.get("picurlArray") or []
         if isinstance(pic_array, list):
@@ -372,7 +426,7 @@ def poll_once(client: ImouClient, seen: set[str], vision_state: dict[str, Any]) 
                 out_file = OUTPUT_DIR / f"{ts_safe}_{alarm_id}_{idx}.jpg"
                 try:
                     if download_image(url, out_file):
-                        on_new_image(out_file, alarm, vision_state)
+                        on_new_image(out_file, alarm, vision_state, stats)
                 except Exception as exc:
                     print(f"[ERROR] Tải ảnh thất bại: {type(exc).__name__}")
 
@@ -385,14 +439,14 @@ def poll_once(client: ImouClient, seen: set[str], vision_state: dict[str, Any]) 
         and CHECK_STATE_WHEN_IDLE
         and (vision_state.get("car_parked") or vision_state.get("door_open"))
     ):
-        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở -> chụp 1 ảnh kiểm tra xem xe đã đi / cửa đã đóng chưa
+        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở -> chụp 1 ảnh kiểm tra lại
         print("[INFO] Đang có trạng thái xe đậu/cửa mở, chụp 1 ảnh kiểm tra lại...")
         try:
             snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
             if snap_url:
                 out_file = OUTPUT_DIR / f"state_check_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
                 if download_image(snap_url, out_file):
-                    on_new_image(out_file, {"localDate": end_str}, vision_state)
+                    on_new_image(out_file, {"localDate": end_str}, vision_state, stats)
         except Exception as exc:
             print(f"[ERROR] Kiểm tra trạng thái bằng snapshot lỗi: {type(exc).__name__}")
 
@@ -414,15 +468,34 @@ def main() -> None:
     )
 
     if run_once:
-        count = poll_once(client, seen, vision_state)
+        stats = {
+            "new_alarms": 0,
+            "ai_checked": 0,
+            "matched_events": 0,
+            "skipped": 0,
+            "ai_errors": 0,
+            "sent_zalo": 0,
+        }
+        count = poll_once(client, seen, vision_state, stats)
+        write_run_summary(stats, vision_state)
         print(f"[DONE] Đã xử lý {count} cảnh báo mới.")
         return
 
     while True:
         try:
-            count = poll_once(client, seen, vision_state)
+            stats = {
+                "new_alarms": 0,
+                "ai_checked": 0,
+                "matched_events": 0,
+                "skipped": 0,
+                "ai_errors": 0,
+                "sent_zalo": 0,
+            }
+            count = poll_once(client, seen, vision_state, stats)
             if count == 0:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] Không có cảnh báo mới.")
+            else:
+                write_run_summary(stats, vision_state)
         except Exception as exc:
             print(f"[ERROR] {exc}")
         time.sleep(POLL_INTERVAL)
