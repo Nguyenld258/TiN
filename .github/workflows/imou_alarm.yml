@@ -1,0 +1,53 @@
+name: Imou Alarm to Zalo
+
+on:
+  schedule:
+    # Chạy tự động mỗi 5 phút (mức nhanh nhất của GitHub Actions)
+    - cron: "*/5 * * * *"
+  workflow_dispatch: # Cho phép bấm chạy thủ công để test
+
+jobs:
+  check-alarms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore seen_alarms cache
+        id: cache-seen
+        uses: actions/cache/restore@v4
+        with:
+          path: seen_alarms.json
+          key: seen-alarms-${{ github.run_id }}
+          restore-keys: |
+            seen-alarms-
+
+      - name: Run Imou alarm fetcher once
+        env:
+          IMOU_API_BASE: ${{ secrets.IMOU_API_BASE || 'https://openapi-sg.easy4ip.com/openapi' }}
+          IMOU_APP_ID: ${{ secrets.IMOU_APP_ID }}
+          IMOU_APP_SECRET: ${{ secrets.IMOU_APP_SECRET }}
+          IMOU_DEVICE_ID: ${{ secrets.IMOU_DEVICE_ID }}
+          IMOU_CHANNEL_ID: ${{ secrets.IMOU_CHANNEL_ID || '0' }}
+          ZALO_BOT_TOKEN: ${{ secrets.ZALO_BOT_TOKEN }}
+          ZALO_CHAT_ID: ${{ secrets.ZALO_CHAT_ID }}
+          LOOKBACK_MINUTES: "20"
+          RUN_ONCE: "true"
+        run: python imou_fetch.py
+
+      - name: Save seen_alarms cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: seen_alarms.json
+          key: seen-alarms-${{ github.run_id }}

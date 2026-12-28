@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+alarm_images/
+seen_alarms.json
+__pycache__/
+*.pyc
