@@ -24,7 +24,7 @@ concurrency:
 jobs:
   check-alarms:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
 
     steps:
       - name: Checkout repo

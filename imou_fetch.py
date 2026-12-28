@@ -34,6 +34,7 @@ ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "60"))
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
 
@@ -326,12 +327,22 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
             ]
 
         for idx, url in enumerate(endpoints):
-            resp = requests.post(
-                url,
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                json=payload,
-                timeout=30,
-            )
+            try:
+                resp = requests.post(
+                    url,
+                    headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=GEMINI_TIMEOUT_SECONDS,
+                )
+            except requests.exceptions.RequestException as exc:
+                last_err = _sanitize_error_text(str(exc) or type(exc).__name__)
+                if m_idx < len(models_to_try) - 1:
+                    print(
+                        f"[AI FALLBACK] Model {model_name} bị lỗi kết nối/timeout ({type(exc).__name__}), "
+                        f"tự chuyển sang {models_to_try[m_idx + 1]}..."
+                    )
+                    break
+                raise RuntimeError(last_err)
             if resp.status_code == 200:
                 parsed = _extract_gemini_json(resp.json())
                 return {
@@ -343,7 +354,7 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
             last_err = _format_gemini_http_error(resp)
             if idx < len(endpoints) - 1 and resp.status_code in (400, 401, 403, 404):
                 continue
-            if m_idx < len(models_to_try) - 1 and resp.status_code in (404, 429):
+            if m_idx < len(models_to_try) - 1 and resp.status_code in (404, 429, 500, 502, 503, 504):
                 print(
                     f"[AI FALLBACK] Model {model_name} trả về HTTP {resp.status_code}, "
                     f"tự chuyển sang {models_to_try[m_idx + 1]}..."
