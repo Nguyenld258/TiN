@@ -171,14 +171,14 @@ def send_photo_to_zalo(image_path: Path, caption: str) -> bool:
     body = resp.json()
     if body.get("ok") is False:
         raise RuntimeError(f"Zalo Bot sendPhoto failed: {body}")
-    print(f"[ZALO] Đã gửi ảnh thành công: {image_path.name}")
+    print(f"[ZALO] Đã gửi ảnh thành công.")
     return True
 
 
 def on_new_image(image_path: Path, alarm: dict[str, Any]) -> None:
     alarm_id = alarm.get("alarmId")
     alarm_time = alarm.get("localDate") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[SAVED] {image_path} | alarmId={alarm_id} | time={alarm_time}")
+    print(f"[SAVED] Đã lưu 1 ảnh cảnh báo mới | time={alarm_time}")
 
     if ZALO_BOT_TOKEN and ZALO_CHAT_ID:
         caption = f"Cảnh báo Imou ({DEVICE_ID})\nThời gian: {alarm_time}\nMã cảnh báo: {alarm_id}"
@@ -229,7 +229,7 @@ def poll_once(client: ImouClient, seen: set[str]) -> int:
             urls.append(thumb_url)
 
         if not urls and USE_SNAP_FALLBACK:
-            print(f"[INFO] alarmId={alarm_id} không có ảnh đính kèm, thử chụp trực tiếp...")
+            print("[INFO] Cảnh báo không có ảnh đính kèm, thử chụp trực tiếp...")
             snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
             if snap_url:
                 urls.append(snap_url)
@@ -238,7 +238,7 @@ def poll_once(client: ImouClient, seen: set[str]) -> int:
         ts_safe = ts_label.replace(":", "-").replace(" ", "_")
 
         if not urls:
-            print(f"[WARN] alarmId={alarm_id} ({ts_label}) không lấy được URL ảnh.")
+            print(f"[WARN] Cảnh báo ({ts_label}) không lấy được URL ảnh.")
         else:
             for idx, url in enumerate(urls, start=1):
                 out_file = OUTPUT_DIR / f"{ts_safe}_{alarm_id}_{idx}.jpg"
@@ -246,7 +246,7 @@ def poll_once(client: ImouClient, seen: set[str]) -> int:
                     if download_image(url, out_file):
                         on_new_image(out_file, alarm)
                 except Exception as exc:
-                    print(f"[ERROR] Tải ảnh thất bại ({url}): {exc}")
+                    print(f"[ERROR] Tải ảnh thất bại: {type(exc).__name__}")
 
         seen.add(alarm_id)
 
@@ -262,8 +262,8 @@ def main() -> None:
     seen = load_seen_ids()
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
 
-    print(f"[START] Đang theo dõi cảnh báo camera {DEVICE_ID} (channel {CHANNEL_ID})")
-    print(f"[START] API Base: {API_BASE} | Chế độ: {'1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s'}")
+    print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
+    print(f"[START] Chế độ: {'1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s'}")
 
     if run_once:
         count = poll_once(client, seen)
