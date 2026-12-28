@@ -33,6 +33,7 @@ ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
+IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
 
 CAMERA_TZ_OFFSET = float(os.getenv("CAMERA_TZ_OFFSET", "7"))
 CAMERA_TZ = timezone(timedelta(hours=CAMERA_TZ_OFFSET))
@@ -158,6 +159,7 @@ def load_vision_state() -> dict[str, Any]:
         "door_open": False,
         "person_at_door": False,
         "last_updated": "",
+        "last_ai_scan": "",
     }
     if not VISION_STATE_FILE.exists():
         return default_state
@@ -168,6 +170,7 @@ def load_vision_state() -> dict[str, Any]:
             "door_open": bool(data.get("door_open", False)),
             "person_at_door": bool(data.get("person_at_door", False)),
             "last_updated": str(data.get("last_updated", "")),
+            "last_ai_scan": str(data.get("last_ai_scan", "")),
         }
     except Exception:
         return default_state
@@ -343,11 +346,13 @@ def evaluate_state_events(
     elif not detected["person_at_door"] and prev_state.get("person_at_door", False):
         events.append("👤 Người trước cửa đã rời đi.")
 
+    now_str = now_camera().strftime("%Y-%m-%d %H:%M:%S")
     new_state = {
         "car_parked": detected["car_parked"],
         "door_open": detected["door_open"],
         "person_at_door": detected["person_at_door"],
-        "last_updated": now_camera().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_updated": now_str,
+        "last_ai_scan": now_str,
     }
     return events, new_state
 
@@ -548,11 +553,45 @@ def validate_config() -> None:
         )
 
 
+def _should_run_idle_ai_scan(
+    vision_state: dict[str, Any], now: datetime, run_once: bool = False
+) -> tuple[bool, str]:
+    if not (GEMINI_API_KEY and CHECK_STATE_WHEN_IDLE):
+        return False, ""
+    if (
+        vision_state.get("car_parked")
+        or vision_state.get("door_open")
+        or vision_state.get("person_at_door")
+    ):
+        return True, "Đang có trạng thái xe đậu/cửa mở/có người, chụp 1 ảnh kiểm tra lại..."
+    if IDLE_SCAN_MINUTES <= 0:
+        return False, ""
+    last_str = str(vision_state.get("last_ai_scan") or vision_state.get("last_updated") or "").strip()
+    if not last_str:
+        return (
+            True,
+            f"Chưa có mốc quét AI trước đó, tự chụp 1 ảnh quét AI định kỳ ({IDLE_SCAN_MINUTES} phút)...",
+        )
+    try:
+        last_dt = datetime.strptime(last_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CAMERA_TZ)
+    except ValueError:
+        return True, "Mốc quét AI cũ không hợp lệ, tự chụp 1 ảnh quét AI định kỳ..."
+    elapsed = (now - last_dt).total_seconds()
+    threshold = max(0, IDLE_SCAN_MINUTES * 60 - (30 if run_once and IDLE_SCAN_MINUTES >= 2 else 0))
+    if elapsed >= threshold:
+        return (
+            True,
+            f"Đã quá {IDLE_SCAN_MINUTES} phút không có cảnh báo mới, tự chụp 1 ảnh quét AI định kỳ...",
+        )
+    return False, ""
+
+
 def poll_once(
     client: ImouClient,
     seen: set[str],
     vision_state: dict[str, Any],
     stats: dict[str, Any] | None = None,
+    run_once: bool = False,
 ) -> int:
     now = now_camera()
     begin_dt = now - timedelta(minutes=LOOKBACK_MINUTES)
@@ -622,25 +661,18 @@ def poll_once(
 
     if new_count > 0:
         save_seen_ids(seen)
-    elif (
-        GEMINI_API_KEY
-        and CHECK_STATE_WHEN_IDLE
-        and (
-            vision_state.get("car_parked")
-            or vision_state.get("door_open")
-            or vision_state.get("person_at_door")
-        )
-    ):
-        # Không có cảnh báo mới nhưng trước đó đang thấy xe đậu / cửa mở / có người -> chụp 1 ảnh kiểm tra lại
-        print("[INFO] Đang có trạng thái xe đậu/cửa mở/có người, chụp 1 ảnh kiểm tra lại...")
-        try:
-            snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
-            if snap_url:
-                out_file = OUTPUT_DIR / f"state_check_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
-                if download_image(snap_url, out_file):
-                    on_new_image(out_file, {"localDate": now_str}, vision_state, stats)
-        except Exception as exc:
-            print(f"[ERROR] Kiểm tra trạng thái bằng snapshot lỗi: {type(exc).__name__}")
+    else:
+        should_scan, idle_reason = _should_run_idle_ai_scan(vision_state, now, run_once=run_once)
+        if should_scan:
+            print(f"[INFO] {idle_reason}")
+            try:
+                snap_url = client.capture_snapshot(DEVICE_ID, CHANNEL_ID)
+                if snap_url:
+                    out_file = OUTPUT_DIR / f"idle_scan_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
+                    if download_image(snap_url, out_file):
+                        on_new_image(out_file, {"localDate": now_str}, vision_state, stats)
+            except Exception as exc:
+                print(f"[ERROR] Quét AI định kỳ bằng snapshot lỗi: {type(exc).__name__}")
 
     return new_count
 
@@ -730,7 +762,7 @@ def main() -> None:
             "last_ai_error": "",
             "sent_zalo": 0,
         }
-        count = poll_once(client, seen, vision_state, stats)
+        count = poll_once(client, seen, vision_state, stats, run_once=True)
         write_run_summary(stats, vision_state)
         print(f"[DONE] Đã xử lý {count} cảnh báo mới.")
         return
