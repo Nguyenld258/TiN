@@ -31,7 +31,7 @@ ZALO_CHAT_ID = os.getenv("ZALO_CHAT_ID", "").strip()
 ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 
 CAMERA_TZ_OFFSET = float(os.getenv("CAMERA_TZ_OFFSET", "7"))
