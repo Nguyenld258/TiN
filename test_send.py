@@ -1,6 +1,3 @@
-from datetime import datetime
-from pathlib import Path
-
 from imou_fetch import (
     API_BASE,
     APP_ID,
@@ -12,6 +9,7 @@ from imou_fetch import (
     ZALO_CHAT_ID,
     ImouClient,
     download_image,
+    now_camera,
     send_photo_to_zalo,
     validate_config,
 )
@@ -34,7 +32,7 @@ def main() -> None:
     print("[2/3] Đang tải ảnh...")
     download_image(snap_url, out_file)
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now_camera().strftime("%Y-%m-%d %H:%M:%S")
     caption = f"[TEST] Ảnh chụp thử từ camera Imou ({DEVICE_ID})\nThời gian: {now_str}"
     print("[3/3] Đang gửi ảnh về Zalo...")
     send_photo_to_zalo(out_file, caption)

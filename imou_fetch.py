@@ -4,7 +4,7 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,13 @@ ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
+
+CAMERA_TZ_OFFSET = float(os.getenv("CAMERA_TZ_OFFSET", "7"))
+CAMERA_TZ = timezone(timedelta(hours=CAMERA_TZ_OFFSET))
+
+
+def now_camera() -> datetime:
+    return datetime.now(timezone.utc).astimezone(CAMERA_TZ)
 
 
 class ImouClient:
@@ -338,7 +345,7 @@ def evaluate_state_events(
         "car_parked": detected["car_parked"],
         "door_open": detected["door_open"],
         "person_at_door": detected["person_at_door"],
-        "last_updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_updated": now_camera().strftime("%Y-%m-%d %H:%M:%S"),
     }
     return events, new_state
 
@@ -385,7 +392,7 @@ def on_new_image(
     vision_state: dict[str, Any],
     stats: dict[str, Any] | None = None,
 ) -> None:
-    alarm_time = alarm.get("localDate") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    alarm_time = alarm.get("localDate") or now_camera().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[SAVED] Đã lưu 1 ảnh cảnh báo mới | time={alarm_time}")
 
     if not (ZALO_BOT_TOKEN and ZALO_CHAT_ID):
@@ -455,6 +462,10 @@ def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> No
     )
     summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
     if summary_path:
+        scan_window = str(stats.get("scan_window", "")).strip()
+        scan_row = ""
+        if scan_window:
+            scan_row = f"| Khung giờ quét (UTC{CAMERA_TZ_OFFSET:+g}) | `{scan_window}` |\n"
         last_ai_error = str(stats.get("last_ai_error", "")).strip()
         error_row = ""
         if last_ai_error:
@@ -464,6 +475,7 @@ def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> No
             "### Báo cáo quét Imou\n\n"
             "| Mục | Số lượng / Trạng thái |\n"
             "| :--- | :--- |\n"
+            f"{scan_row}"
             f"| Cảnh báo mới từ Imou | **{stats['new_alarms']}** |\n"
             f"| Đã kiểm tra bằng Gemini AI | **{stats['ai_checked']}** |\n"
             f"| Đạt yêu cầu (xe/cửa/người đổi trạng thái) | **{stats['matched_events']}** |\n"
@@ -502,12 +514,17 @@ def poll_once(
     vision_state: dict[str, Any],
     stats: dict[str, Any] | None = None,
 ) -> int:
-    now = datetime.now()
+    now = now_camera()
     begin_dt = now - timedelta(minutes=LOOKBACK_MINUTES)
+    end_dt = now + timedelta(minutes=2)
     begin_str = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
-    end_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
     alarms = client.get_alarm_messages(DEVICE_ID, CHANNEL_ID, begin_str, end_str, count=30)
+    if stats is not None:
+        stats["scan_window"] = f"{begin_str} -> {end_str}"
+    print(f"[SCAN] Khung giờ camera (UTC{CAMERA_TZ_OFFSET:+g}): {begin_str} -> {end_str} | Tìm thấy: {len(alarms)} bản ghi")
     new_count = 0
 
     for alarm in sorted(alarms, key=lambda a: str(a.get("time", ""))):
@@ -532,7 +549,7 @@ def poll_once(
             if snap_url:
                 urls.append(snap_url)
 
-        ts_label = str(alarm.get("localDate") or now.strftime("%Y-%m-%d %H:%M:%S"))
+        ts_label = str(alarm.get("localDate") or now_str)
         ts_safe = ts_label.replace(":", "-").replace(" ", "_")
 
         if not urls:
@@ -568,7 +585,7 @@ def poll_once(
             if snap_url:
                 out_file = OUTPUT_DIR / f"state_check_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
                 if download_image(snap_url, out_file):
-                    on_new_image(out_file, {"localDate": end_str}, vision_state, stats)
+                    on_new_image(out_file, {"localDate": now_str}, vision_state, stats)
         except Exception as exc:
             print(f"[ERROR] Kiểm tra trạng thái bằng snapshot lỗi: {type(exc).__name__}")
 
@@ -591,6 +608,7 @@ def main() -> None:
 
     if run_once:
         stats: dict[str, Any] = {
+            "scan_window": "",
             "new_alarms": 0,
             "ai_checked": 0,
             "matched_events": 0,
@@ -607,6 +625,7 @@ def main() -> None:
     while True:
         try:
             stats = {
+                "scan_window": "",
                 "new_alarms": 0,
                 "ai_checked": 0,
                 "matched_events": 0,
@@ -617,7 +636,7 @@ def main() -> None:
             }
             count = poll_once(client, seen, vision_state, stats)
             if count == 0:
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] Không có cảnh báo mới.")
+                print(f"[{now_camera().strftime('%H:%M:%S')}] Không có cảnh báo mới.")
             else:
                 write_run_summary(stats, vision_state)
         except Exception as exc:
