@@ -34,12 +34,12 @@ ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
 ZALO_SEND_ENABLED = os.getenv("ZALO_SEND_ENABLED", "true").lower() == "true"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv(
         "GEMINI_FALLBACK_MODELS",
-        os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite,gemini-3-flash-preview"),
+        os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash,gemini-3-flash-preview"),
     ).split(",")
     if m.strip()
 ]
@@ -61,6 +61,7 @@ OPENROUTER_MODELS_LIST = [
 ]
 
 AI_MASK_NEIGHBOR = os.getenv("AI_MASK_NEIGHBOR", "true").lower() == "true"
+AI_MASK_FAR_ROAD = os.getenv("AI_MASK_FAR_ROAD", "true").lower() == "true"
 
 # Đa giác tọa độ chuẩn hóa (x_ratio, y_ratio) che vùng sân gạch & vỉa hè nhà hàng xóm
 # phía sau bức tường bê tông thấp màu trắng xám ở góc trên-trái khung hình.
@@ -72,25 +73,34 @@ NEIGHBOR_MASK_POLYGON: tuple[tuple[float, float], ...] = (
     (0.420, 0.000),
 )
 
+# Đa giác che làn đường đối diện và nhà bên kia đường (góc trên-phải) để AI chỉ tập trung
+# vào sân gạch đỏ và dải đường nhựa sát mép sân trước cửa nhà.
+FAR_ROAD_MASK_POLYGON: tuple[tuple[float, float], ...] = (
+    (0.505, 0.000),
+    (0.595, 0.088),
+    (0.760, 0.142),
+    (1.000, 0.285),
+    (1.000, 0.000),
+)
+
 VISION_PROMPT = (
     "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
     '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
-    "Bố cục khung hình nhà cần theo dõi:\n"
-    "- Vùng tô đen có viền đỏ ở góc TRÊN-TRÁI (phía sau bức tường bê tông thấp màu trắng xám) là sân gạch & vỉa hè nhà hàng xóm đã bị che bỏ — TUYỆT ĐỐI bỏ qua, không tính bất kỳ người hay xe nào trong hoặc sát mép vùng bị che này.\n"
-    "- Sân nhà cần theo dõi CHỈ tính từ bức tường bê tông thấp màu trắng xám (ngăn giữa 2 nhà) và bồn cây quay về phía gần camera (phần sân gạch đỏ ở giữa/dưới khung hình và cánh cửa sắt tối màu dọc mép TRÁI từ bức tường trắng trở xuống).\n"
-    "- Mép trên-phải là mặt đường nhựa công cộng ngoài cửa.\n"
+    "Bố cục khung hình:\n"
+    "- Ảnh có 2 vùng tô đen có viền đỏ đã bị che bỏ: góc TRÊN-TRÁI (sân nhà hàng xóm phía sau tường trắng) và góc TRÊN-PHẢI (làn đường bên kia và nhà đối diện). TUYỆT ĐỐI bỏ qua 2 vùng tô đen này.\n"
+    "- Phần KHÔNG bị tô đen gồm: cánh cửa sắt tối màu sát mép TRÁI (từ tường trắng quay xuống), sân lát gạch đỏ nhà này (từ tường trắng quay về gần camera), và dải đường nhựa áp sát ngay mép sân gạch đỏ trước cửa nhà.\n"
     "Quy tắc đánh giá:\n"
-    "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trực tiếp trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc đậu chắn ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe máy/xe đạp, KHÔNG tính xe bên nhà hàng xóm (vùng tô đen phía sau tường trắng), KHÔNG tính xe đậu bên kia đường nhựa (mép trên-phải) hay xe chỉ chạy thoáng qua.\n"
+    "- car_parked = true khi thấy có xe ô tô (bất kể màu đen, trắng, đỏ...) nằm rõ ràng trong phần KHÔNG bị tô đen — bao gồm ô tô đậu trên sân gạch đỏ HOẶC ô tô đậu trên dải đường nhựa sát mép sân gạch đỏ trước cửa nhà (dù bánh xe vẫn ở ngoài mép gạch đỏ). KHÔNG tính xe máy/xe đạp và KHÔNG tính xe nằm trong 2 vùng tô đen viền đỏ.\n"
     "- door_open = true CHỈ KHI cánh cửa sắt tối màu sát mép TRÁI (từ bức tường trắng quay xuống dưới) đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
-    "- person_at_door = true CHỈ KHI có người có thân/chân đứng rõ ràng trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc đứng ngay sát cửa sắt mép TRÁI. KHÔNG tính người ở vùng nhà hàng xóm (vùng tô đen phía sau tường trắng), người đứng sau bồn cây, hoặc người đi ngoài đường nhựa/bên kia đường.\n"
+    "- person_at_door = true CHỈ KHI có người có thân/chân đứng hoặc bước rõ ràng trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc ngay sát cửa sắt mép TRÁI. KHÔNG tính người đi ngang ngoài đường nhựa, người ngồi trong ô tô, hay trong 2 vùng tô đen viền đỏ.\n"
     "- Nếu thực sự không chắc chắn, chọn false."
 )
 
 
 def _prepare_image_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
-    """Che vùng sân gạch & vỉa hè nhà hàng xóm trên bản sao bộ nhớ trước khi gửi cho AI."""
+    """Che vùng nhà hàng xóm & làn đường đối diện trên bản sao bộ nhớ trước khi gửi cho AI."""
     mime_type = _detect_image_mime(raw_bytes)
-    if not AI_MASK_NEIGHBOR:
+    if not AI_MASK_NEIGHBOR and not AI_MASK_FAR_ROAD:
         return raw_bytes, mime_type
     try:
         from PIL import Image, ImageDraw
@@ -98,16 +108,21 @@ def _prepare_image_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
         with Image.open(io.BytesIO(raw_bytes)) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
-            pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
             draw = ImageDraw.Draw(rgb)
-            draw.polygon(pts, fill=(18, 18, 18))
             border_width = max(2, int(round(min(w, h) * 0.004)))
-            draw.line(pts, fill=(220, 40, 40), width=border_width)
+            if AI_MASK_NEIGHBOR:
+                pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
+                draw.polygon(pts, fill=(18, 18, 18))
+                draw.line(pts, fill=(220, 40, 40), width=border_width)
+            if AI_MASK_FAR_ROAD:
+                pts = [(int(round(x * w)), int(round(y * h))) for x, y in FAR_ROAD_MASK_POLYGON]
+                draw.polygon(pts, fill=(18, 18, 18))
+                draw.line(pts[:-1], fill=(220, 40, 40), width=border_width)
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=90)
             return buf.getvalue(), "image/jpeg"
     except Exception as exc:
-        print(f"[AI WARN] Không áp dụng được vùng che nhà hàng xóm ({type(exc).__name__}), dùng ảnh gốc.")
+        print(f"[AI WARN] Không áp dụng được vùng che ({type(exc).__name__}), dùng ảnh gốc.")
         return raw_bytes, mime_type
 
 
@@ -115,6 +130,9 @@ def _ai_enabled() -> bool:
     return bool(GEMINI_API_KEY or OPENROUTER_API_KEY)
 CHECK_STATE_WHEN_IDLE = os.getenv("CHECK_STATE_WHEN_IDLE", "true").lower() == "true"
 IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
+CAR_CONFIRM_COUNT = max(1, int(os.getenv("CAR_CONFIRM_COUNT", "2")))
+DOOR_CONFIRM_COUNT = max(1, int(os.getenv("DOOR_CONFIRM_COUNT", "1")))
+PERSON_CONFIRM_COUNT = max(1, int(os.getenv("PERSON_CONFIRM_COUNT", "1")))
 
 CAMERA_TZ_OFFSET = float(os.getenv("CAMERA_TZ_OFFSET", "7"))
 CAMERA_TZ = timezone(timedelta(hours=CAMERA_TZ_OFFSET))
@@ -235,10 +253,15 @@ def save_seen_ids(seen: set[str]) -> None:
 
 
 def load_vision_state() -> dict[str, Any]:
-    default_state = {
+    default_state: dict[str, Any] = {
         "car_parked": False,
         "door_open": False,
         "person_at_door": False,
+        "pending_counts": {
+            "car_parked": 0,
+            "door_open": 0,
+            "person_at_door": 0,
+        },
         "last_updated": "",
         "last_ai_scan": "",
     }
@@ -246,10 +269,16 @@ def load_vision_state() -> dict[str, Any]:
         return default_state
     try:
         data = json.loads(VISION_STATE_FILE.read_text(encoding="utf-8"))
+        pending = data.get("pending_counts") or {}
         return {
             "car_parked": bool(data.get("car_parked", False)),
             "door_open": bool(data.get("door_open", False)),
             "person_at_door": bool(data.get("person_at_door", False)),
+            "pending_counts": {
+                "car_parked": int(pending.get("car_parked", 0)),
+                "door_open": int(pending.get("door_open", 0)),
+                "person_at_door": int(pending.get("person_at_door", 0)),
+            },
             "last_updated": str(data.get("last_updated", "")),
             "last_ai_scan": str(data.get("last_ai_scan", "")),
         }
@@ -587,26 +616,40 @@ def evaluate_state_events(
     prev_state: dict[str, Any], detected: dict[str, Any]
 ) -> tuple[list[str], dict[str, Any]]:
     events: list[str] = []
-    if detected["car_parked"] and not prev_state["car_parked"]:
-        events.append("🚗 Có xe ô tô đậu trước cửa.")
-    elif not detected["car_parked"] and prev_state["car_parked"]:
-        events.append("🚗 Xe ô tô đã rời đi.")
+    prev_pending = prev_state.get("pending_counts") or {}
+    new_pending: dict[str, int] = {}
+    confirmed: dict[str, bool] = {}
 
-    if detected["door_open"] and not prev_state["door_open"]:
-        events.append("🚪 Phát hiện cửa đang mở.")
-    elif not detected["door_open"] and prev_state["door_open"]:
-        events.append("🚪 Cửa đã đóng lại.")
-
-    if detected["person_at_door"] and not prev_state.get("person_at_door", False):
-        events.append("👤 Có người đứng trước cửa.")
-    elif not detected["person_at_door"] and prev_state.get("person_at_door", False):
-        events.append("👤 Người trước cửa đã rời đi.")
+    rules = (
+        ("car_parked", CAR_CONFIRM_COUNT, "🚗 Có xe ô tô đậu trước cửa.", "🚗 Xe ô tô đã rời đi."),
+        ("door_open", DOOR_CONFIRM_COUNT, "🚪 Phát hiện cửa đang mở.", "🚪 Cửa đã đóng lại."),
+        ("person_at_door", PERSON_CONFIRM_COUNT, "👤 Có người đứng trước cửa.", "👤 Người trước cửa đã rời đi."),
+    )
+    for key, threshold, msg_on, msg_off in rules:
+        prev_val = bool(prev_state.get(key, False))
+        det_val = bool(detected.get(key, False))
+        if det_val == prev_val:
+            confirmed[key] = prev_val
+            new_pending[key] = 0
+        else:
+            count = int(prev_pending.get(key, 0)) + 1
+            if count >= threshold:
+                confirmed[key] = det_val
+                new_pending[key] = 0
+                events.append(msg_on if det_val else msg_off)
+            else:
+                confirmed[key] = prev_val
+                new_pending[key] = count
+                print(
+                    f"[AI DEBOUNCE] Chờ xác nhận {key} -> {det_val} ({count}/{threshold}), chưa gửi Zalo."
+                )
 
     now_str = now_camera().strftime("%Y-%m-%d %H:%M:%S")
     new_state = {
-        "car_parked": detected["car_parked"],
-        "door_open": detected["door_open"],
-        "person_at_door": detected["person_at_door"],
+        "car_parked": confirmed["car_parked"],
+        "door_open": confirmed["door_open"],
+        "person_at_door": confirmed["person_at_door"],
+        "pending_counts": new_pending,
         "last_updated": now_str,
         "last_ai_scan": now_str,
     }
@@ -749,6 +792,8 @@ def on_new_image(
 
 def write_run_summary(stats: dict[str, Any], vision_state: dict[str, Any]) -> None:
     car_status = "Đang có xe đậu" if vision_state.get("car_parked") else "Không có xe"
+    if int((vision_state.get("pending_counts") or {}).get("car_parked", 0)) > 0:
+        car_status += " (đang chờ xác nhận đổi trạng thái)"
     door_status = "Đang mở" if vision_state.get("door_open") else "Đang đóng"
     person_status = "Đang có người đứng" if vision_state.get("person_at_door") else "Không có người"
     print(
@@ -824,6 +869,8 @@ def _should_run_idle_ai_scan(
         or vision_state.get("person_at_door")
     ):
         return True, "Đang có trạng thái xe đậu/cửa mở/có người, chụp 1 ảnh kiểm tra lại..."
+    if any(int(v or 0) > 0 for v in (vision_state.get("pending_counts") or {}).values()):
+        return True, "Đang có trạng thái chờ xác nhận chống nhiễu, chụp 1 ảnh kiểm tra lại..."
     if IDLE_SCAN_MINUTES <= 0:
         return False, ""
     last_str = str(vision_state.get("last_ai_scan") or vision_state.get("last_updated") or "").strip()
