@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -58,19 +59,55 @@ OPENROUTER_MODELS_LIST = [
     if m.strip()
 ]
 
+AI_MASK_NEIGHBOR = os.getenv("AI_MASK_NEIGHBOR", "true").lower() == "true"
+
+# Đa giác tọa độ chuẩn hóa (x_ratio, y_ratio) che vùng sân gạch & vỉa hè nhà hàng xóm
+# phía sau bức tường bê tông thấp màu trắng xám ở góc trên-trái khung hình.
+NEIGHBOR_MASK_POLYGON: tuple[tuple[float, float], ...] = (
+    (0.068, 0.000),
+    (0.100, 0.200),
+    (0.144, 0.405),
+    (0.342, 0.240),
+    (0.420, 0.000),
+)
+
 VISION_PROMPT = (
     "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
     '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
     "Bố cục khung hình nhà cần theo dõi:\n"
-    "- Cửa chính là cánh cửa sắt tối màu chạy dọc sát mép TRÁI khung hình, đối diện phần sân lát gạch đỏ.\n"
-    "- Sân nhà là vùng lát gạch đỏ vuông ở giữa và bên trái khung hình; mép trên-phải là mặt đường nhựa.\n"
-    "- Phía sau bức tường bê tông thấp và bồn cây ở góc TRÊN-TRÁI / TRÊN-GIỮA là sân và vỉa hè của nhà bên cạnh (KHÔNG thuộc nhà này).\n"
+    "- Vùng tô đen có viền đỏ ở góc TRÊN-TRÁI (phía sau bức tường bê tông thấp màu trắng xám) là sân gạch & vỉa hè nhà hàng xóm đã bị che bỏ — TUYỆT ĐỐI bỏ qua, không tính bất kỳ người hay xe nào trong hoặc sát mép vùng bị che này.\n"
+    "- Sân nhà cần theo dõi CHỈ tính từ bức tường bê tông thấp màu trắng xám (ngăn giữa 2 nhà) và bồn cây quay về phía gần camera (phần sân gạch đỏ ở giữa/dưới khung hình và cánh cửa sắt tối màu dọc mép TRÁI từ bức tường trắng trở xuống).\n"
+    "- Mép trên-phải là mặt đường nhựa công cộng ngoài cửa.\n"
     "Quy tắc đánh giá:\n"
-    "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trên sân gạch đỏ hoặc trên mặt đường nhựa ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe ô tô/xe máy đậu bên nhà kế bên (sau bồn cây/tường thấp ở góc trên) và không tính xe máy/xe đạp.\n"
-    "- door_open = true nếu cánh cửa sắt tối màu ở sát mép TRÁI khung hình đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
-    "- person_at_door = true nếu có người đang đứng, ngồi, dừng lại hoặc bước vào vùng sân gạch đỏ hoặc ngay sát cửa sắt mép TRÁI (không tính người đi thoáng qua ngoài xa trên đường nhựa hoặc bên nhà kế bên).\n"
+    "- car_parked = true CHỈ KHI có xe ô tô đang đậu/dừng trực tiếp trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc đậu chắn ngay sát mép sân gạch đỏ trước cửa nhà này. KHÔNG tính xe máy/xe đạp, KHÔNG tính xe bên nhà hàng xóm (vùng tô đen phía sau tường trắng), KHÔNG tính xe đậu bên kia đường nhựa (mép trên-phải) hay xe chỉ chạy thoáng qua.\n"
+    "- door_open = true CHỈ KHI cánh cửa sắt tối màu sát mép TRÁI (từ bức tường trắng quay xuống dưới) đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
+    "- person_at_door = true CHỈ KHI có người có thân/chân đứng rõ ràng trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc đứng ngay sát cửa sắt mép TRÁI. KHÔNG tính người ở vùng nhà hàng xóm (vùng tô đen phía sau tường trắng), người đứng sau bồn cây, hoặc người đi ngoài đường nhựa/bên kia đường.\n"
     "- Nếu thực sự không chắc chắn, chọn false."
 )
+
+
+def _prepare_image_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
+    """Che vùng sân gạch & vỉa hè nhà hàng xóm trên bản sao bộ nhớ trước khi gửi cho AI."""
+    mime_type = _detect_image_mime(raw_bytes)
+    if not AI_MASK_NEIGHBOR:
+        return raw_bytes, mime_type
+    try:
+        from PIL import Image, ImageDraw
+
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
+            draw = ImageDraw.Draw(rgb)
+            draw.polygon(pts, fill=(18, 18, 18))
+            border_width = max(2, int(round(min(w, h) * 0.004)))
+            draw.line(pts, fill=(220, 40, 40), width=border_width)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=90)
+            return buf.getvalue(), "image/jpeg"
+    except Exception as exc:
+        print(f"[AI WARN] Không áp dụng được vùng che nhà hàng xóm ({type(exc).__name__}), dùng ảnh gốc.")
+        return raw_bytes, mime_type
 
 
 def _ai_enabled() -> bool:
@@ -437,8 +474,8 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
     if not _ai_enabled():
         return None
     raw_bytes = image_path.read_bytes()
-    mime_type = _detect_image_mime(raw_bytes)
-    img_b64 = base64.b64encode(raw_bytes).decode("ascii")
+    ai_bytes, mime_type = _prepare_image_for_ai(raw_bytes)
+    img_b64 = base64.b64encode(ai_bytes).decode("ascii")
 
     gemini_err = ""
     if GEMINI_API_KEY:
