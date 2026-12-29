@@ -31,6 +31,7 @@ VISION_STATE_FILE = Path("vision_state.json")
 ZALO_BOT_TOKEN = os.getenv("ZALO_BOT_TOKEN", "").strip()
 ZALO_CHAT_ID = os.getenv("ZALO_CHAT_ID", "").strip()
 ZALO_API_BASE = "https://bot-api.zaloplatforms.com"
+ZALO_SEND_ENABLED = os.getenv("ZALO_SEND_ENABLED", "true").lower() == "true"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
@@ -658,6 +659,9 @@ def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2
 
 
 def send_photo_to_zalo(image_path: Path, caption: str) -> bool:
+    if not ZALO_SEND_ENABLED:
+        print("[ZALO] Đang tạm dừng gửi ảnh (ZALO_SEND_ENABLED=false), bỏ qua không gửi.")
+        return False
     if not ZALO_BOT_TOKEN or not ZALO_CHAT_ID:
         return False
     url = f"{ZALO_API_BASE}/bot{ZALO_BOT_TOKEN}/sendPhoto"
