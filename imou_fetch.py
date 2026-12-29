@@ -63,42 +63,51 @@ OPENROUTER_MODELS_LIST = [
 AI_MASK_NEIGHBOR = os.getenv("AI_MASK_NEIGHBOR", "true").lower() == "true"
 AI_MASK_FAR_ROAD = os.getenv("AI_MASK_FAR_ROAD", "true").lower() == "true"
 
-# Đa giác tọa độ chuẩn hóa (x_ratio, y_ratio) che vùng sân gạch & vỉa hè nhà hàng xóm
-# phía sau bức tường bê tông thấp màu trắng xám ở góc trên-trái khung hình.
+# Đa giác tọa độ chuẩn hóa (x_ratio, y_ratio) che vùng sân gạch, vỉa hè và phần đường
+# trước cửa nhà hàng xóm (phía sau bức tường bê tông thấp màu trắng xám & bồn cây vàng).
 NEIGHBOR_MASK_POLYGON: tuple[tuple[float, float], ...] = (
     (0.068, 0.000),
     (0.100, 0.200),
     (0.144, 0.405),
     (0.342, 0.240),
-    (0.420, 0.000),
+    (0.495, 0.260),
+    (0.650, 0.140),
+    (0.650, 0.000),
 )
 
 # Đa giác che làn đường đối diện và nhà bên kia đường (góc trên-phải) để AI chỉ tập trung
 # vào sân gạch đỏ và dải đường nhựa sát mép sân trước cửa nhà.
 FAR_ROAD_MASK_POLYGON: tuple[tuple[float, float], ...] = (
-    (0.505, 0.000),
-    (0.595, 0.088),
+    (0.650, 0.000),
+    (0.650, 0.140),
     (0.760, 0.142),
     (1.000, 0.285),
     (1.000, 0.000),
+)
+
+# Đường vạch mốc 1/3 chiều dài vỉa hè/mép sân gạch đỏ nhà mình (tính từ bồn cây vàng đến chậu cây góc phải).
+CAR_ONE_THIRD_GUIDE_LINE: tuple[tuple[float, float], tuple[float, float]] = (
+    (0.613, 0.407),
+    (0.870, 0.208),
 )
 
 VISION_PROMPT = (
     "Hãy phân tích ảnh camera an ninh trước cửa nhà này và chỉ trả về JSON đúng cấu trúc:\n"
     '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
     "Bố cục khung hình:\n"
-    "- Ảnh có 2 vùng tô đen có viền đỏ đã bị che bỏ: góc TRÊN-TRÁI (sân nhà hàng xóm phía sau tường trắng) và góc TRÊN-PHẢI (làn đường bên kia và nhà đối diện). TUYỆT ĐỐI bỏ qua 2 vùng tô đen này.\n"
+    "- Vùng tô đen có viền đỏ ở phía trên khung hình đã bị che bỏ hoàn toàn (bao gồm sân/vỉa hè nhà hàng xóm sau tường trắng, phần đường trước cửa nhà hàng xóm trên bồn cây vàng, và làn đường đối diện). TUYỆT ĐỐI bỏ qua vùng tô đen này.\n"
     "- Phần KHÔNG bị tô đen gồm: cánh cửa sắt tối màu sát mép TRÁI (từ tường trắng quay xuống), sân lát gạch đỏ nhà này (từ tường trắng quay về gần camera), và dải đường nhựa áp sát ngay mép sân gạch đỏ trước cửa nhà.\n"
+    "- Đường vạch kẻ màu XANH LÁ trên mặt đường đánh dấu mốc 1/3 chiều dài vỉa hè/mép sân gạch đỏ nhà này (tính từ bồn cây vàng xuống chậu cây góc dưới-phải).\n"
     "Quy tắc đánh giá:\n"
-    "- car_parked = true khi thấy có xe ô tô (bất kể màu đen, trắng, đỏ...) nằm rõ ràng trong phần KHÔNG bị tô đen — bao gồm ô tô đậu trên sân gạch đỏ HOẶC ô tô đậu trên dải đường nhựa sát mép sân gạch đỏ trước cửa nhà (dù bánh xe vẫn ở ngoài mép gạch đỏ). KHÔNG tính xe máy/xe đạp và KHÔNG tính xe nằm trong 2 vùng tô đen viền đỏ.\n"
+    "- car_parked = true CHỈ KHI có xe ô tô (bất kể màu sắc) đậu trên sân gạch đỏ nhà này HOẶC đậu trên dải đường nhựa sát mép sân gạch đỏ VÀ che ít nhất 1/3 chiều dài mép sân gạch đỏ (vỉa hè) nhà này (thân xe phải tràn rõ ràng qua vạch XANH LÁ hoặc chiếm ít nhất 1/3 đoạn mép sân từ bồn cây vàng xuống góc phải). KHÔNG tính xe ô tô của nhà hàng xóm chỉ thò một góc đầu hoặc đuôi xe nhỏ (< 1/3 mép sân) ở khoảng giữa bồn cây vàng và vạch xanh lá hoặc sát mép phải khung hình; KHÔNG tính xe máy/xe đạp và KHÔNG tính vật thể trong vùng tô đen viền đỏ.\n"
     "- door_open = true CHỈ KHI cánh cửa sắt tối màu sát mép TRÁI (từ bức tường trắng quay xuống dưới) đang mở hé hoặc mở rộng (thấy cánh cửa xoay ra sân hoặc thấy khoảng tối/sáng bên trong nhà qua khe mở).\n"
-    "- person_at_door = true CHỈ KHI có người có thân/chân đứng hoặc bước rõ ràng trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc ngay sát cửa sắt mép TRÁI. KHÔNG tính người đi ngang ngoài đường nhựa, người ngồi trong ô tô, hay trong 2 vùng tô đen viền đỏ.\n"
+    "- person_at_door = true CHỈ KHI có người có thân/chân đứng hoặc bước rõ ràng trên phần sân gạch đỏ của nhà này (từ bức tường trắng quay về gần camera) hoặc ngay sát cửa sắt mép TRÁI. KHÔNG tính người đi ngang ngoài đường nhựa, người ngồi trong ô tô, hay trong vùng tô đen viền đỏ.\n"
     "- Nếu thực sự không chắc chắn, chọn false."
 )
 
 
 def _prepare_image_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
-    """Che vùng nhà hàng xóm & làn đường đối diện trên bản sao bộ nhớ trước khi gửi cho AI."""
+    """Che vùng nhà hàng xóm & làn đường đối diện và kẻ mốc 1/3 vỉa hè trên bản sao gửi AI."""
     mime_type = _detect_image_mime(raw_bytes)
     if not AI_MASK_NEIGHBOR and not AI_MASK_FAR_ROAD:
         return raw_bytes, mime_type
@@ -110,14 +119,32 @@ def _prepare_image_for_ai(raw_bytes: bytes) -> tuple[bytes, str]:
             w, h = rgb.size
             draw = ImageDraw.Draw(rgb)
             border_width = max(2, int(round(min(w, h) * 0.004)))
+            if AI_MASK_NEIGHBOR and AI_MASK_FAR_ROAD:
+                n_pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
+                f_pts = [(int(round(x * w)), int(round(y * h))) for x, y in FAR_ROAD_MASK_POLYGON]
+                draw.polygon(n_pts, fill=(18, 18, 18))
+                draw.polygon(f_pts, fill=(18, 18, 18))
+                combined_border = n_pts[:-1] + f_pts[2:-1]
+                draw.line(combined_border, fill=(220, 40, 40), width=border_width)
+            elif AI_MASK_NEIGHBOR:
+                n_pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
+                draw.polygon(n_pts, fill=(18, 18, 18))
+                draw.line(n_pts[:-1], fill=(220, 40, 40), width=border_width)
+            elif AI_MASK_FAR_ROAD:
+                f_pts = [(int(round(x * w)), int(round(y * h))) for x, y in FAR_ROAD_MASK_POLYGON]
+                draw.polygon(f_pts, fill=(18, 18, 18))
+                draw.line(f_pts[1:-1], fill=(220, 40, 40), width=border_width)
+
             if AI_MASK_NEIGHBOR:
-                pts = [(int(round(x * w)), int(round(y * h))) for x, y in NEIGHBOR_MASK_POLYGON]
-                draw.polygon(pts, fill=(18, 18, 18))
-                draw.line(pts, fill=(220, 40, 40), width=border_width)
-            if AI_MASK_FAR_ROAD:
-                pts = [(int(round(x * w)), int(round(y * h))) for x, y in FAR_ROAD_MASK_POLYGON]
-                draw.polygon(pts, fill=(18, 18, 18))
-                draw.line(pts[:-1], fill=(220, 40, 40), width=border_width)
+                g1, g2 = CAR_ONE_THIRD_GUIDE_LINE
+                draw.line(
+                    [
+                        (int(round(g1[0] * w)), int(round(g1[1] * h))),
+                        (int(round(g2[0] * w)), int(round(g2[1] * h))),
+                    ],
+                    fill=(0, 215, 90),
+                    width=border_width,
+                )
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=90)
             return buf.getvalue(), "image/jpeg"
