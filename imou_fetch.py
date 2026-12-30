@@ -859,12 +859,6 @@ def _should_run_idle_ai_scan(
 ) -> tuple[bool, str]:
     if not (_ai_enabled() and CHECK_STATE_WHEN_IDLE):
         return False, ""
-    if (
-        vision_state.get("car_parked")
-        or vision_state.get("door_open")
-        or vision_state.get("person_at_door")
-    ):
-        return True, "Đang có trạng thái xe đậu/cửa mở/có người, chụp 1 ảnh kiểm tra lại..."
     if any(int(v or 0) > 0 for v in (vision_state.get("pending_counts") or {}).values()):
         return True, "Đang có trạng thái chờ xác nhận chống nhiễu, chụp 1 ảnh kiểm tra lại..."
     if IDLE_SCAN_MINUTES <= 0:
@@ -882,6 +876,15 @@ def _should_run_idle_ai_scan(
     elapsed = (now - last_dt).total_seconds()
     threshold = max(0, IDLE_SCAN_MINUTES * 60 - (30 if run_once and IDLE_SCAN_MINUTES >= 2 else 0))
     if elapsed >= threshold:
+        if (
+            vision_state.get("car_parked")
+            or vision_state.get("door_open")
+            or vision_state.get("person_at_door")
+        ):
+            return (
+                True,
+                f"Đã đủ {IDLE_SCAN_MINUTES} phút không có cảnh báo mới, tự chụp 1 ảnh kiểm tra lại trạng thái...",
+            )
         return (
             True,
             f"Đã quá {IDLE_SCAN_MINUTES} phút không có cảnh báo mới, tự chụp 1 ảnh quét AI định kỳ...",
