@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import time
@@ -88,8 +89,10 @@ VISION_PROMPT = (
     '{"car_parked": true/false, "door_open": true/false, "person_at_door": true/false, "summary": "mô tả ngắn gọn 1 câu tiếng Việt"}\n'
     "Quy tắc đánh giá:\n"
     "1. car_parked = true khi thấy rõ xe ô tô (xe con, SUV, xe bán tải, xe tải, bất kể màu gì) đang đậu trên sân gạch đỏ "
-    "HOẶC đậu sát mép sân gạch đỏ trước cửa nhà và che ít nhất 1/3 chiều dài mép sân gạch đỏ (tính từ bồn cây vàng đến chậu cây góc dưới-phải). "
-    "Chọn false nếu không có ô tô nào như vậy (chỉ có xe máy/xe đạp, hoặc xe chỉ thò một góc đầu/đuôi rất nhỏ < 1/3 mép sân, hoặc xe ở xa phía làn đường bên kia sát mép trên-phải).\n"
+    "HOẶC đậu sát mép sân gạch đỏ trước cửa nhà — kể cả khi phần đuôi xe bị che đen nhưng phần đầu xe (có bánh xe, ca-pô hoặc đèn trước) "
+    "hoặc thân xe lộ rõ vượt qua bồn cây vàng và chiếm từ khoảng 1/3 chiều dài mép sân gạch đỏ trở lên (tính từ bồn cây vàng đến chậu cây góc dưới-phải). "
+    "Chọn false khi sân và mép sân trống, chỉ có xe máy/xe đạp, xe chỉ ló một mẩu cản rất nhỏ sát mép vùng đen (không thấy bánh xe hay thân xe), "
+    "hoặc xe ở xa phía làn đường bên kia sát mép trên-phải.\n"
     "2. door_open = true CHỈ KHI cánh cửa sắt tối màu dọc sát mép TRÁI khung hình (từ bức tường bê tông thấp màu trắng quay xuống dưới) đang mở hé hoặc mở rộng.\n"
     "3. person_at_door = true CHỈ KHI có người đang đứng hoặc bước rõ ràng trên phần sân gạch đỏ (từ bức tường trắng quay về gần camera) hoặc ngay sát cửa sắt mép TRÁI "
     "(không tính người đi ngoài đường nhựa hoặc người ngồi trong ô tô)."
@@ -129,6 +132,51 @@ IDLE_SCAN_MINUTES = int(os.getenv("IDLE_SCAN_MINUTES", "5"))
 CAR_CONFIRM_COUNT = max(1, int(os.getenv("CAR_CONFIRM_COUNT", "2")))
 DOOR_CONFIRM_COUNT = max(1, int(os.getenv("DOOR_CONFIRM_COUNT", "1")))
 PERSON_CONFIRM_COUNT = max(1, int(os.getenv("PERSON_CONFIRM_COUNT", "1")))
+
+CAR_STATIC_LOCK_ENABLED = os.getenv("CAR_STATIC_LOCK_ENABLED", "true").lower() == "true"
+CAR_ZONE_BBOX: tuple[float, float, float, float] = (0.25, 0.14, 0.98, 0.85)
+CAR_ZONE_GRID: tuple[int, int] = (16, 12)
+CAR_ZONE_SIG_LEN = CAR_ZONE_GRID[0] * CAR_ZONE_GRID[1]
+CAR_STATIC_NCC_THRESHOLD = float(os.getenv("CAR_STATIC_NCC_THRESHOLD", "0.95"))
+CAR_STATIC_TOP15_THRESHOLD = float(os.getenv("CAR_STATIC_TOP15_THRESHOLD", "28.0"))
+
+
+def _compute_car_zone_signature(image_path: Path) -> list[int] | None:
+    """Tính chữ ký độ sáng 16x12 vùng đậu xe (sau khi che nhà hàng xóm) để phát hiện xe đứng yên."""
+    try:
+        from PIL import Image
+
+        ai_bytes, _ = _prepare_image_for_ai(image_path.read_bytes())
+        with Image.open(io.BytesIO(ai_bytes)) as im:
+            w, h = im.size
+            x1 = int(round(CAR_ZONE_BBOX[0] * w))
+            y1 = int(round(CAR_ZONE_BBOX[1] * h))
+            x2 = int(round(CAR_ZONE_BBOX[2] * w))
+            y2 = int(round(CAR_ZONE_BBOX[3] * h))
+            crop = im.crop((x1, y1, x2, y2)).convert("L")
+            small = crop.resize(CAR_ZONE_GRID, Image.Resampling.BILINEAR)
+            getter = getattr(small, "get_flattened_data", None)
+            pixels = list(getter()) if callable(getter) else list(small.getdata())
+            return [int(v) for v in pixels]
+    except Exception as exc:
+        print(f"[AI WARN] Không tính được chữ ký vùng đậu xe ({type(exc).__name__}).")
+        return None
+
+
+def _compare_car_zone_signatures(sig_a: list[int], sig_b: list[int]) -> tuple[float, float]:
+    """So sánh 2 chữ ký vùng đậu xe -> (ncc, top15_diff) bất biến với thay đổi độ sáng đều."""
+    n = len(sig_a)
+    mean_a = sum(sig_a) / n
+    mean_b = sum(sig_b) / n
+    ca = [x - mean_a for x in sig_a]
+    cb = [x - mean_b for x in sig_b]
+    num = sum(a * b for a, b in zip(ca, cb))
+    den = math.sqrt(sum(a * a for a in ca) * sum(b * b for b in cb))
+    ncc = (num / den) if den > 1e-9 else 1.0
+    diffs = sorted((abs(a - b) for a, b in zip(ca, cb)), reverse=True)
+    top_k = max(1, n // 7)
+    top15_diff = sum(diffs[:top_k]) / top_k
+    return ncc, top15_diff
 
 CAMERA_TZ_OFFSET = float(os.getenv("CAMERA_TZ_OFFSET", "7"))
 CAMERA_TZ = timezone(timedelta(hours=CAMERA_TZ_OFFSET))
@@ -258,6 +306,7 @@ def load_vision_state() -> dict[str, Any]:
             "door_open": 0,
             "person_at_door": 0,
         },
+        "car_zone_signature": [],
         "last_updated": "",
         "last_ai_scan": "",
     }
@@ -266,6 +315,13 @@ def load_vision_state() -> dict[str, Any]:
     try:
         data = json.loads(VISION_STATE_FILE.read_text(encoding="utf-8"))
         pending = data.get("pending_counts") or {}
+        raw_sig = data.get("car_zone_signature")
+        car_sig: list[int] = []
+        if isinstance(raw_sig, list) and len(raw_sig) == CAR_ZONE_SIG_LEN:
+            try:
+                car_sig = [int(v) for v in raw_sig]
+            except (TypeError, ValueError):
+                car_sig = []
         return {
             "car_parked": bool(data.get("car_parked", False)),
             "door_open": bool(data.get("door_open", False)),
@@ -275,6 +331,7 @@ def load_vision_state() -> dict[str, Any]:
                 "door_open": int(pending.get("door_open", 0)),
                 "person_at_door": int(pending.get("person_at_door", 0)),
             },
+            "car_zone_signature": car_sig,
             "last_updated": str(data.get("last_updated", "")),
             "last_ai_scan": str(data.get("last_ai_scan", "")),
         }
@@ -609,12 +666,33 @@ def analyze_image_with_gemini(image_path: Path) -> dict[str, Any] | None:
 
 
 def evaluate_state_events(
-    prev_state: dict[str, Any], detected: dict[str, Any]
+    prev_state: dict[str, Any],
+    detected: dict[str, Any],
+    car_zone_sig: list[int] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     events: list[str] = []
     prev_pending = prev_state.get("pending_counts") or {}
     new_pending: dict[str, int] = {}
     confirmed: dict[str, bool] = {}
+
+    prev_sig = prev_state.get("car_zone_signature")
+    has_valid_sigs = (
+        CAR_STATIC_LOCK_ENABLED
+        and isinstance(car_zone_sig, list)
+        and len(car_zone_sig) == CAR_ZONE_SIG_LEN
+        and isinstance(prev_sig, list)
+        and len(prev_sig) == CAR_ZONE_SIG_LEN
+    )
+    car_static_locked = False
+    if has_valid_sigs and bool(detected.get("car_parked", False)) != bool(prev_state.get("car_parked", False)):
+        ncc, top15_diff = _compare_car_zone_signatures(prev_sig, car_zone_sig)
+        if ncc >= CAR_STATIC_NCC_THRESHOLD and top15_diff <= CAR_STATIC_TOP15_THRESHOLD:
+            car_static_locked = True
+            prev_car = bool(prev_state.get("car_parked", False))
+            print(
+                f"[AI STATIC LOCK] Vùng đậu xe không dịch chuyển "
+                f"(NCC={ncc:.4f}, top15={top15_diff:.1f}) -> giữ nguyên car_parked={prev_car}, bỏ qua đổi ý AI."
+            )
 
     rules = (
         ("car_parked", CAR_CONFIRM_COUNT, "🚗 Có xe ô tô đậu trước cửa.", "🚗 Xe ô tô đã rời đi."),
@@ -623,7 +701,7 @@ def evaluate_state_events(
     )
     for key, threshold, msg_on, msg_off in rules:
         prev_val = bool(prev_state.get(key, False))
-        det_val = bool(detected.get(key, False))
+        det_val = prev_val if (key == "car_parked" and car_static_locked) else bool(detected.get(key, False))
         if det_val == prev_val:
             confirmed[key] = prev_val
             new_pending[key] = 0
@@ -640,12 +718,22 @@ def evaluate_state_events(
                     f"[AI DEBOUNCE] Chờ xác nhận {key} -> {det_val} ({count}/{threshold}), chưa gửi Zalo."
                 )
 
+    next_sig: list[int] = list(prev_sig) if isinstance(prev_sig, list) and len(prev_sig) == CAR_ZONE_SIG_LEN else []
+    if (
+        isinstance(car_zone_sig, list)
+        and len(car_zone_sig) == CAR_ZONE_SIG_LEN
+        and not car_static_locked
+        and new_pending["car_parked"] == 0
+    ):
+        next_sig = list(car_zone_sig)
+
     now_str = now_camera().strftime("%Y-%m-%d %H:%M:%S")
     new_state = {
         "car_parked": confirmed["car_parked"],
         "door_open": confirmed["door_open"],
         "person_at_door": confirmed["person_at_door"],
         "pending_counts": new_pending,
+        "car_zone_signature": next_sig,
         "last_updated": now_str,
         "last_ai_scan": now_str,
     }
@@ -757,7 +845,8 @@ def on_new_image(
                 f"người={detected['person_at_door']} — {detected['summary']}"
             )
 
-        events, new_state = evaluate_state_events(vision_state, detected)
+        car_zone_sig = _compute_car_zone_signature(image_path) if CAR_STATIC_LOCK_ENABLED else None
+        events, new_state = evaluate_state_events(vision_state, detected, car_zone_sig=car_zone_sig)
         vision_state.update(new_state)
         save_vision_state(vision_state)
         print(
