@@ -24,6 +24,7 @@ CHANNEL_ID = os.getenv("IMOU_CHANNEL_ID", "0").strip()
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "15"))
 LOOKBACK_MINUTES = int(os.getenv("LOOKBACK_MINUTES", "10"))
 USE_SNAP_FALLBACK = os.getenv("USE_SNAP_FALLBACK", "true").lower() == "true"
+MAX_ALARM_AI_PER_RUN = max(1, int(os.getenv("MAX_ALARM_AI_PER_RUN", "3")))
 
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "alarm_images"))
 STATE_FILE = Path("seen_alarms.json")
@@ -1003,10 +1004,24 @@ def poll_once(
     need_live_snap = False
     latest_alarm_for_snap: dict[str, Any] | None = None
 
-    for alarm in sorted(alarms, key=lambda a: str(a.get("time", ""))):
+    unseen_alarms = [
+        alarm
+        for alarm in sorted(alarms, key=lambda a: str(a.get("time", "")))
+        if str(alarm.get("alarmId", "")) and str(alarm.get("alarmId", "")) not in seen
+    ]
+    if _ai_enabled() and len(unseen_alarms) > MAX_ALARM_AI_PER_RUN:
+        skipped_old = unseen_alarms[:-MAX_ALARM_AI_PER_RUN]
+        for old_alarm in skipped_old:
+            seen.add(str(old_alarm.get("alarmId", "")))
+            new_count += 1
+        print(
+            f"[INFO] Có {len(unseen_alarms)} cảnh báo mới cùng lúc, "
+            f"chỉ phân tích AI {MAX_ALARM_AI_PER_RUN} cảnh báo mới nhất để bảo vệ quota."
+        )
+        unseen_alarms = unseen_alarms[-MAX_ALARM_AI_PER_RUN:]
+
+    for alarm in unseen_alarms:
         alarm_id = str(alarm.get("alarmId", ""))
-        if not alarm_id or alarm_id in seen:
-            continue
 
         new_count += 1
         if stats is not None:
@@ -1016,7 +1031,7 @@ def poll_once(
         if isinstance(pic_array, list):
             urls.extend(u for u in pic_array if isinstance(u, str) and u.startswith("http"))
         thumb_url = alarm.get("thumbUrl")
-        if not urls and isinstance(thumb_url, str) and thumb_url.startswith("http"):
+        if isinstance(thumb_url, str) and thumb_url.startswith("http") and thumb_url not in urls:
             urls.append(thumb_url)
 
         ts_label = str(alarm.get("localDate") or now_str)
@@ -1026,14 +1041,15 @@ def poll_once(
         if not urls:
             print(f"[WARN] Cảnh báo ({ts_label}) không lấy được URL ảnh.")
         else:
-            # Nếu bật AI thì chỉ cần kiểm tra 1 ảnh đại diện cho mỗi cảnh báo để tiết kiệm quota
-            selected_urls = urls[:1] if _ai_enabled() else urls
-            for idx, url in enumerate(selected_urls, start=1):
+            for idx, url in enumerate(urls, start=1):
                 out_file = OUTPUT_DIR / f"{ts_safe}_{alarm_id}_{idx}.jpg"
                 try:
                     if download_image(url, out_file):
+                        print(f"[ALARM IMG] Đã dùng ảnh gốc không mã hóa đúng thời điểm cảnh báo ({ts_label}).")
                         on_new_image(out_file, alarm, vision_state, stats)
                         got_valid_image = True
+                        if _ai_enabled():
+                            break
                 except Exception as exc:
                     print(f"[ERROR] Tải ảnh thất bại: {type(exc).__name__}")
 
