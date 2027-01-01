@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 alarm_images/
+.imou_native/
 seen_alarms.json
 vision_state.json
 __pycache__/

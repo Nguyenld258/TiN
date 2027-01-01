@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,8 @@ APP_ID = os.getenv("IMOU_APP_ID", "").strip()
 APP_SECRET = os.getenv("IMOU_APP_SECRET", "").strip()
 DEVICE_ID = os.getenv("IMOU_DEVICE_ID", "").strip()
 CHANNEL_ID = os.getenv("IMOU_CHANNEL_ID", "0").strip()
+IMOU_SAFETY_CODE = os.getenv("IMOU_SAFETY_CODE", "").strip()
+IMOU_NATIVE_DIR = Path(os.getenv("IMOU_NATIVE_DIR", ".imou_native"))
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "15"))
 LOOKBACK_MINUTES = int(os.getenv("LOOKBACK_MINUTES", "10"))
 USE_SNAP_FALLBACK = os.getenv("USE_SNAP_FALLBACK", "true").lower() == "true"
@@ -354,6 +357,7 @@ def _sanitize_error_text(text: str, max_len: int = 240) -> str:
         APP_SECRET,
         APP_ID,
         DEVICE_ID,
+        IMOU_SAFETY_CODE,
     ):
         if secret:
             cleaned = cleaned.replace(secret, "***")
@@ -766,6 +770,61 @@ def _detect_image_mime(data: bytes) -> str:
     return "image/jpeg"
 
 
+_PIC_DECODER: Any = None
+_PIC_DECODER_INIT_DONE = False
+
+
+def _get_pic_decoder() -> Any | None:
+    """Tải lazy LCOpenPicDecoder (chỉ hoạt động trên Linux x86-64 có đủ 2 file .so Imou)."""
+    global _PIC_DECODER, _PIC_DECODER_INIT_DONE
+    if _PIC_DECODER_INIT_DONE:
+        return _PIC_DECODER
+    _PIC_DECODER_INIT_DONE = True
+    if not sys.platform.startswith("linux"):
+        return None
+    client_so = IMOU_NATIVE_DIR / "libLCOpenApiClient.so"
+    sdk_so = IMOU_NATIVE_DIR / "libLCOpenSDK.so"
+    if not (client_so.exists() and sdk_so.exists()):
+        return None
+    try:
+        from pyimouapi2.pic_decode import LCOpenPicDecoder
+
+        decoder = LCOpenPicDecoder(IMOU_NATIVE_DIR)
+        decoder.load()
+        _PIC_DECODER = decoder
+        print("[DECRYPT] Đã nạp thư viện giải mã ảnh DHAV chính chủ Imou.")
+    except Exception as exc:
+        print(f"[DECRYPT WARN] Không nạp được thư viện giải mã DHAV ({type(exc).__name__}).")
+        _PIC_DECODER = None
+    return _PIC_DECODER
+
+
+def _try_decrypt_dhav(data: bytes) -> tuple[bytes | None, str]:
+    """Giải mã ảnh cảnh báo DHAV sang JPEG chuẩn nếu đang chạy trên Linux có đủ thư viện .so."""
+    decoder = _get_pic_decoder()
+    if decoder is None:
+        return None, "DHAV_NO_NATIVE"
+    try:
+        from pyimouapi2.pic_decode import PicDecodeError
+
+        raw = decoder.decrypt_bytes(
+            data,
+            device_id=DEVICE_ID,
+            encrypt_key=(IMOU_SAFETY_CODE or DEVICE_ID),
+            use_tcm=True,
+        )
+        normalized, norm_reason = _normalize_image_bytes(raw)
+        if normalized is not None:
+            return normalized, norm_reason
+        return None, f"DHAV_INVALID_OUTPUT ({norm_reason})"
+    except PicDecodeError as exc:
+        if getattr(exc, "code", None) == 2:
+            return None, "DHAV_WRONG_KEY"
+        return None, f"DHAV_SDK_CODE_{getattr(exc, 'code', 'ERR')}"
+    except Exception as exc:
+        return None, f"DHAV_ERR_{type(exc).__name__}"
+
+
 def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2.0) -> bool:
     for attempt in range(1, retries + 1):
         resp = requests.get(url, timeout=30)
@@ -777,7 +836,20 @@ def download_image(url: str, save_path: Path, retries: int = 6, delay: float = 2
         normalized, reason = _normalize_image_bytes(resp.content)
         if normalized is None:
             if reason == "DHAV_ENCRYPTED":
-                print("[INFO] Ảnh cảnh báo từ Imou đang ở dạng mã hóa (DHAV), sẽ chuyển sang chụp ảnh trực tiếp không mã hóa.")
+                decrypted, dec_reason = _try_decrypt_dhav(resp.content)
+                if decrypted is not None:
+                    save_path.write_bytes(decrypted)
+                    print(f"[DECRYPT] Đã giải mã thành công ảnh cảnh báo gốc DHAV ({len(decrypted)} bytes).")
+                    return True
+                if dec_reason == "DHAV_WRONG_KEY":
+                    print(
+                        "[INFO] Ảnh DHAV cần mã an toàn IMOU_SAFETY_CODE đúng trong GitHub Secrets, "
+                        "tạm chuyển sang chụp ảnh trực tiếp."
+                    )
+                elif dec_reason == "DHAV_NO_NATIVE":
+                    print("[INFO] Ảnh cảnh báo từ Imou đang ở dạng mã hóa (DHAV), sẽ chuyển sang chụp ảnh trực tiếp không mã hóa.")
+                else:
+                    print(f"[INFO] Giải mã DHAV không thành công ({dec_reason}), sẽ chuyển sang chụp ảnh trực tiếp.")
             else:
                 print(f"[WARN] Nội dung tải về không phải ảnh hợp lệ ({reason}).")
             return False
@@ -1143,6 +1215,78 @@ def test_ai_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
     write_run_summary(stats, vision_state)
 
 
+def test_decrypt_once(client: ImouClient, vision_state: dict[str, Any]) -> None:
+    now = now_camera()
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    begin_str = (now - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+    end_str = (now + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S")
+    stats: dict[str, Any] = {
+        "scan_window": f"test_decrypt ({begin_str} -> {end_str})",
+        "new_alarms": 0,
+        "ai_checked": 0,
+        "ai_summary": "",
+        "matched_events": 0,
+        "skipped": 0,
+        "ai_errors": 0,
+        "last_ai_error": "",
+        "sent_zalo": 0,
+    }
+    print(f"[INFO] Đang lấy cảnh báo Imou gần nhất trong 6 giờ qua để thử giải mã DHAV...")
+    alarms = client.get_alarm_messages(DEVICE_ID, CHANNEL_ID, begin_str, end_str, count=10)
+    if not alarms:
+        print("[INFO] Không tìm thấy cảnh báo nào trong 6 giờ qua.")
+        write_run_summary(stats, vision_state)
+        return
+    latest = sorted(alarms, key=lambda a: str(a.get("time", "")))[-1]
+    stats["new_alarms"] = 1
+    ts_label = str(latest.get("localDate") or now_str)
+    urls = [u for u in (latest.get("picurlArray") or []) if isinstance(u, str) and u.startswith("http")]
+    thumb = latest.get("thumbUrl")
+    if isinstance(thumb, str) and thumb.startswith("http") and thumb not in urls:
+        urls.append(thumb)
+    if not urls:
+        stats["ai_errors"] = 1
+        stats["last_ai_error"] = "Cảnh báo gần nhất không có URL ảnh"
+        write_run_summary(stats, vision_state)
+        return
+
+    out_file = OUTPUT_DIR / f"test_decrypt_{now.strftime('%Y-%m-%d_%H-%M-%S')}.jpg"
+    print(f"[INFO] Đang thử tải & giải mã ảnh cảnh báo lúc {ts_label} (có IMOU_SAFETY_CODE: {bool(IMOU_SAFETY_CODE)})...")
+    if not download_image(urls[0], out_file):
+        stats["ai_errors"] = 1
+        stats["last_ai_error"] = "Chưa giải mã được ảnh DHAV (xem log [INFO]/[DECRYPT] phía trên)"
+        write_run_summary(stats, vision_state)
+        return
+
+    try:
+        from PIL import Image
+
+        with Image.open(out_file) as im:
+            print(f"[DECRYPT OK] Ảnh giải mã hợp lệ: {im.size[0]}x{im.size[1]} ({im.mode}) | time={ts_label}")
+    except Exception as exc:
+        print(f"[DECRYPT WARN] Không đọc được kích thước ảnh sau giải mã: {type(exc).__name__}")
+
+    if _ai_enabled():
+        try:
+            detected = analyze_image_with_gemini(out_file)
+            if not detected:
+                raise RuntimeError("Không nhận được kết quả hợp lệ từ AI.")
+            stats["ai_checked"] = 1
+            stats["ai_summary"] = (
+                f"[{detected.get('model', GEMINI_MODEL)}] "
+                f"xe={detected['car_parked']}, cửa={detected['door_open']}, "
+                f"người={detected['person_at_door']} — {detected['summary']}"
+            )
+            print(f"[AI TEST DECRYPT] {stats['ai_summary']}")
+        except Exception as exc:
+            err_detail = _sanitize_error_text(str(exc) or type(exc).__name__)
+            stats["ai_errors"] = 1
+            stats["last_ai_error"] = err_detail
+            print(f"[AI ERROR] AI phân tích ảnh giải mã lỗi: {err_detail}")
+
+    write_run_summary(stats, vision_state)
+
+
 def main() -> None:
     validate_config()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1151,6 +1295,7 @@ def main() -> None:
     vision_state = load_vision_state()
     run_once = os.getenv("RUN_ONCE", "false").lower() == "true"
     test_ai = os.getenv("TEST_AI_SNAP", "false").lower() == "true"
+    test_decrypt = os.getenv("TEST_DECRYPT_ALARM", "false").lower() == "true"
 
     print(f"[START] Đang theo dõi cảnh báo camera (channel {CHANNEL_ID})")
     ai_label = "TẮT"
@@ -1160,10 +1305,16 @@ def main() -> None:
         ai_label = f"BẬT ({GEMINI_MODEL})"
     elif OPENROUTER_API_KEY:
         ai_label = "BẬT (OpenRouter)"
-    print(
-        f"[START] AI lọc: {ai_label} | "
-        f"Chế độ: {'test AI' if test_ai else ('1 lần (GitHub Actions)' if run_once else f'lặp mỗi {POLL_INTERVAL}s')}"
+    mode_label = (
+        "test giải mã DHAV"
+        if test_decrypt
+        else ("test AI" if test_ai else ("1 lần (GitHub Actions)" if run_once else f"lặp mỗi {POLL_INTERVAL}s"))
     )
+    print(f"[START] AI lọc: {ai_label} | Chế độ: {mode_label}")
+
+    if test_decrypt:
+        test_decrypt_once(client, vision_state)
+        return
 
     if test_ai:
         test_ai_once(client, vision_state)

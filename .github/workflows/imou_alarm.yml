@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = chụp thử & test AI)"
+        description: "Chế độ chạy (alarm = kiểm tra cảnh báo, test_snap = chụp gửi Zalo ngay, test_ai = chụp thử & test AI, test_decrypt = giải mã ảnh cảnh báo DHAV gần nhất)"
         required: true
         default: "alarm"
         type: choice
@@ -13,6 +13,7 @@ on:
           - alarm
           - test_snap
           - test_ai
+          - test_decrypt
 
 permissions:
   contents: read
@@ -40,6 +41,48 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Cache official Imou native decrypt libs
+        id: cache-imou-native
+        uses: actions/cache@v4
+        with:
+          path: .imou_native
+          key: imou-native-picdecode-v1
+
+      - name: Download official Imou decrypt libs if missing
+        if: steps.cache-imou-native.outputs.cache-hit != 'true'
+        run: |
+          python - <<'PY'
+          import io, zipfile, requests
+          from pathlib import Path
+          out_dir = Path(".imou_native")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          urls = [
+              "https://openapi.easy4ip.com/openweb/getPublicResourceUrl?resourceType=HTTPInterfaceCallDemo",
+              "https://openapi.lechange.cn/openweb/getPublicResourceUrl?resourceType=ImageDecrpt",
+          ]
+          headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+          extracted = 0
+          for u in urls:
+              try:
+                  r = requests.get(u, headers=headers, timeout=90)
+                  r.raise_for_status()
+                  if r.content[:2] != b"PK":
+                      continue
+                  with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                      for member in zf.namelist():
+                          fname = Path(member).name
+                          if fname in ("libLCOpenApiClient.so", "libLCOpenSDK.so"):
+                              (out_dir / fname).write_bytes(zf.read(member))
+                              extracted += 1
+                              print(f"Extracted {fname}")
+                  if extracted >= 2:
+                      break
+              except Exception as exc:
+                  print(f"Warning: download attempt failed ({type(exc).__name__})")
+          if extracted < 2:
+              print("Warning: native decrypt libs unavailable; will fall back to live snapshot.")
+          PY
+
       - name: Restore seen_alarms and vision_state cache
         id: cache-seen
         uses: actions/cache/restore@v4
@@ -58,6 +101,8 @@ jobs:
           IMOU_APP_SECRET: ${{ secrets.IMOU_APP_SECRET }}
           IMOU_DEVICE_ID: ${{ secrets.IMOU_DEVICE_ID }}
           IMOU_CHANNEL_ID: ${{ secrets.IMOU_CHANNEL_ID || '0' }}
+          IMOU_SAFETY_CODE: ${{ secrets.IMOU_SAFETY_CODE }}
+          IMOU_NATIVE_DIR: ".imou_native"
           ZALO_BOT_TOKEN: ${{ secrets.ZALO_BOT_TOKEN }}
           ZALO_CHAT_ID: ${{ secrets.ZALO_CHAT_ID }}
           ZALO_SEND_ENABLED: "true"
@@ -75,6 +120,8 @@ jobs:
             python test_send.py
           elif [ "${{ inputs.mode }}" = "test_ai" ]; then
             TEST_AI_SNAP=true python imou_fetch.py
+          elif [ "${{ inputs.mode }}" = "test_decrypt" ]; then
+            TEST_DECRYPT_ALARM=true python imou_fetch.py
           else
             python imou_fetch.py
           fi
